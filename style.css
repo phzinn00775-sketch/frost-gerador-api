@@ -1,0 +1,37 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
+:root{--red:#f02635;--red2:#a90f1c;--bg:#080809;--muted:#929298}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% 38%,#1a0b0d 0,#0a090a 42%,#070708 78%);color:#f7f7f8;font-family:Inter,Arial,sans-serif;display:flex;flex-direction:column;overflow-x:hidden}
+.glow{position:fixed;width:360px;height:360px;border-radius:50%;filter:blur(110px);opacity:.13;pointer-events:none;background:#e51b2b}
+.glow-one{top:18%;left:-180px}.glow-two{right:-180px;bottom:8%}
+.topbar{height:82px;padding:0 7%;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff0d;position:relative;z-index:1}
+.brand{display:flex;gap:12px;align-items:center;color:#fff;text-decoration:none;font-size:14px;font-weight:800;letter-spacing:1.5px}
+.brand b{color:var(--red)}
+.brand-mark{display:grid;place-items:center;width:34px;height:34px;border:1px solid #f0263580;color:#fff;background:#f0263518;box-shadow:0 0 22px #f0263530;font-size:19px;font-weight:900}
+.online{font-size:10px;letter-spacing:1.5px;color:#b9b9bd}.online i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#43d17a;box-shadow:0 0 10px #43d17a;margin-right:8px}
+.hero{width:min(100% - 32px,600px);margin:auto;text-align:center;padding:78px 0 65px;position:relative;z-index:1}
+.eyebrow{font-size:10px;font-weight:800;letter-spacing:3px;color:#e9a0a5;display:flex;align-items:center;justify-content:center;gap:10px}
+.eyebrow span{width:22px;height:1px;background:var(--red)}
+h1{font-size:clamp(36px,8vw,60px);line-height:1.05;letter-spacing:-2.5px;margin:22px 0 12px;font-weight:900}
+h1 em{font-style:normal;color:var(--red);text-shadow:0 0 28px #f0263540}
+.subtitle{color:#a6a6ad;font-size:14px;line-height:1.6;margin:0 0 36px}
+.panel{max-width:450px;margin:auto;text-align:left;padding:28px;background:linear-gradient(145deg,#151416,#0e0d0f);border:1px solid #ffffff16;box-shadow:0 18px 70px #0009,0 0 35px #e51b2b0b;position:relative}
+.panel:before{content:"";position:absolute;top:-1px;left:25%;right:25%;height:1px;background:linear-gradient(90deg,transparent,var(--red),transparent)}
+.panel-heading{display:flex;align-items:center;gap:14px;margin-bottom:28px}
+.lock-icon{width:42px;height:42px;display:grid;place-items:center;background:#f0263517;border:1px solid #f0263540;color:#ff5965;font-size:25px}
+.panel-heading h2{font-size:13px;letter-spacing:1.8px;margin:0 0 5px}.panel-heading p{font-size:11px;color:var(--muted);margin:0}
+label{display:block;font-size:10px;letter-spacing:1.5px;font-weight:800;color:#c9c9ce;margin-bottom:10px}
+.input-wrap{display:flex;align-items:center;background:#09090a;border:1px solid #ffffff20;height:52px;padding:0 15px;transition:.2s}
+.input-wrap:focus-within{border-color:#f02635;box-shadow:0 0 0 3px #f0263515}
+.key-symbol{color:var(--red);font-size:19px;margin-right:11px}
+input{background:transparent;border:0;outline:0;color:white;width:100%;font:500 13px Inter,Arial}
+input::placeholder{color:#66666d}
+button{width:100%;height:52px;margin-top:16px;border:0;background:linear-gradient(100deg,#b90e1d,#f02635);color:white;font-size:11px;font-weight:900;letter-spacing:1.7px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:14px;box-shadow:0 8px 25px #f0263530;transition:transform .2s,filter .2s}
+button:hover{filter:brightness(1.15);transform:translateY(-1px)}button:disabled{opacity:.65;cursor:wait;transform:none}
+button b{font-size:19px;font-weight:400}
+.result{min-height:42px;margin-top:18px;padding:12px;background:#ffffff08;border:1px solid #ffffff0d;color:#a8a8ae;font-size:11px;line-height:1.5}
+.result.success{color:#74e3a0;border-color:#3abf7050;background:#3abf7010}.result.error{color:#ff858d;border-color:#f0263550;background:#f0263510}
+.panel-foot{display:flex;justify-content:space-between;margin-top:20px;color:#77777e;font-size:8px;letter-spacing:1.2px}
+.note{margin-top:25px;color:#77777e;font-size:10px}.note span{color:var(--red);margin-right:5px}
+footer{text-align:center;padding:22px 12px;border-top:1px solid #ffffff0d;color:#65656c;font-size:9px;letter-spacing:1.2px}
+@media(max-width:520px){.topbar{height:70px;padding:0 18px}.brand{font-size:11px;letter-spacing:1px}.online{font-size:8px}.hero{padding:65px 0 55px}.panel{padding:22px 18px}h1{letter-spacing:-1.5px}}
