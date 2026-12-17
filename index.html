@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090909">
+  <title>EQUIP GENERATION</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="glow glow-one"></div><div class="glow glow-two"></div>
+  <header class="topbar">
+    <a class="brand" href="#"><span class="brand-mark">E</span><span>EQUIP <b>GENERATION</b></span></a>
+    <span class="online"><i></i> SISTEMA ONLINE</span>
+  </header>
+
+  <main class="hero">
+    <div class="eyebrow"><span></span> SISTEMA DE AUTENTICAÇÃO</div>
+    <h1>ACESSO <em>EXCLUSIVO</em></h1>
+    <p class="subtitle">Insira sua key para validar o acesso ao sistema.</p>
+
+    <section class="panel">
+      <div class="panel-heading">
+        <div class="lock-icon">⌑</div>
+        <div><h2>VALIDAR KEY</h2><p>Autenticação segura</p></div>
+      </div>
+      <form id="key-form">
+        <label for="key-input">SUA KEY</label>
+        <div class="input-wrap">
+          <span class="key-symbol">⌘</span>
+          <input id="key-input" type="text" placeholder="Digite sua key aqui..." autocomplete="off" required>
+        </div>
+        <button id="submit-button" type="submit"><span>VALIDAR ACESSO</span><b>→</b></button>
+      </form>
+      <div id="result" class="result" role="status" aria-live="polite">Aguardando validação da key.</div>
+      <div class="panel-foot"><span>● CONEXÃO PROTEGIDA</span><span>API EQUIP</span></div>
+    </section>
+    <div class="note"><span>✦</span> Não compartilhe sua key com outras pessoas.</div>
+  </main>
+
+  <footer>© <span id="year"></span> EQUIP GENERATION. TODOS OS DIREITOS RESERVADOS.</footer>
+  <script src="app.js"></script>
+</body>
+</html>
