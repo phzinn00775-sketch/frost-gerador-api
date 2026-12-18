@@ -11,7 +11,9 @@ const app = express();
 
 app.set("trust proxy", 1);
 app.use(helmet());
-app.use(cors());
+app.use(cors({
+  origin: "https://equip-generation-site.vercel.app"
+}));
 app.use(express.json({ limit: "20kb" }));
 app.use(rateLimit({ windowMs: 60000, limit: 120 }));
 
