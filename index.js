@@ -196,8 +196,22 @@ app.post("/auth/login", async (req, res) => {
     if (!username || !password) {
       return res.status(400).json({ error: "Informe usuário e senha." });
     }
-    // LOGIN DO REVENDEDOR
+// LOGIN DO ADMINISTRADOR
 
+if (username === OWNER_USERNAME && password === OWNER_PASSWORD) {
+  const token = generateToken({
+    username: OWNER_USERNAME,
+    role: "admin"
+  });
+
+  return res.json({
+    token,
+    role: "admin",
+    username: OWNER_USERNAME
+  });
+}
+
+// LOGIN DO REVENDEDOR
     const user = db.prepare(
       "SELECT * FROM users WHERE username = ?"
     ).get(username);
