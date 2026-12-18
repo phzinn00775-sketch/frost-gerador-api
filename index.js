@@ -509,7 +509,7 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     keyPriceCents: Number(setting("key_price_cents") || 50)
   });
 });
-
+```js
 // REVENDEDOR - GERAR KEY
 
 app.post(
@@ -544,7 +544,9 @@ app.post(
       const days = Number(expiresInDays);
 
       if (!Number.isInteger(days) || days < 1 || days > 3650) {
-        return res.status(400).json({ error: "Validade da key inválida." });
+        return res.status(400).json({
+          error: "Validade da key inválida."
+        });
       }
 
       expiresAt = new Date(
@@ -552,13 +554,66 @@ app.post(
       ).toISOString();
     }
 
-    const debit = db.prepare('UPDATE users SET credits = credits - 1 WHERE id = ? AND credits > 0').run(user.id);
-    if (!debit.changes) return res.status(403).json({ error: 'Você não tem créditos. Compre mais Keys pelo PIX.', code: 'NO_CREDITS' });
-    const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt);
-    db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -1, 'Geração de Key', new Date().toISOString());
-    res.status(201).json({ ...result, credits: user.credits - 1 });
+    const generateTransaction = db.transaction(() => {
+      const debit = db.prepare(`
+        UPDATE users
+        SET credits = credits - 1
+        WHERE id = ? AND credits > 0
+      `).run(user.id);
+
+      if (!debit.changes) {
+        throw new Error("NO_CREDITS");
+      }
+
+      const result = createKey(
+        `reseller:${user.id}:${user.username}`,
+        expiresAt
+      );
+
+      db.prepare(`
+        INSERT INTO credit_ledger
+        (id, user_id, delta, reason, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(
+        crypto.randomUUID(),
+        user.id,
+        -1,
+        "Geração de Key",
+        new Date().toISOString()
+      );
+
+      return result;
+    });
+
+    try {
+      const result = generateTransaction();
+
+      const updatedUser = db.prepare(
+        "SELECT credits FROM users WHERE id = ?"
+      ).get(user.id);
+
+      res.status(201).json({
+        ...result,
+        credits: updatedUser.credits
+      });
+
+    } catch (error) {
+      if (error.message === "NO_CREDITS") {
+        return res.status(403).json({
+          error: "Você não tem créditos. Compre mais Keys pelo PIX.",
+          code: "NO_CREDITS"
+        });
+      }
+
+      console.error(error);
+
+      res.status(500).json({
+        error: "Erro ao gerar Key."
+      });
+    }
   }
 );
+```
 
 // REVENDEDOR - LISTAR SUAS KEYS
 
