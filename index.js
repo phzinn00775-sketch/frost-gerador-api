@@ -624,9 +624,9 @@ app.post(
 
       console.error(error);
 
-      res.status(500).json({
-        error: "Erro ao gerar Key."
-      });
+res.status(500).json({
+  error: "Erro ao gerar Key."
+});
     }
   }
 );
