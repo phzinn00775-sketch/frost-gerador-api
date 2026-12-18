@@ -198,16 +198,20 @@ app.post("/auth/login", async (req, res) => {
     }
 // LOGIN DO ADMINISTRADOR
 
-const token = generateToken({
-  username: OWNER_USERNAME,
-  role: "owner"
-});
+if (
+  String(username).trim() === String(OWNER_USERNAME || "").trim() &&
+  String(password) === String(OWNER_PASSWORD || "")
+) {
+  const token = generateToken({
+    username: OWNER_USERNAME,
+    role: "owner"
+  });
 
-return res.json({
-  token,
-  role: "owner",
-  username: OWNER_USERNAME
-});
+  return res.json({
+    token,
+    role: "owner",
+    username: OWNER_USERNAME
+  });
 }
 
 // LOGIN DO REVENDEDOR
