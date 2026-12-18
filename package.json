@@ -1,14 +1,10 @@
 {
   "name": "frost-gerador-api",
-  "version": "2.0.0",
-  "description": "API EQUIP GENERATION com sistema de revendedores",
+  "version": "2.1.0",
+  "description": "API EQUIP GENERATION com créditos e pagamentos PIX manuais",
   "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "engines": {
-    "node": "22.x"
-  },
+  "scripts": {"start": "node index.js"},
+  "engines": {"node": "22.x"},
   "dependencies": {
     "better-sqlite3": "^11.8.1",
     "cors": "^2.8.5",

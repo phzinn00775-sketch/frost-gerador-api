@@ -11,10 +11,8 @@ const app = express();
 
 app.set("trust proxy", 1);
 app.use(helmet());
-app.use(cors({
-  origin: "https://equip-generation-site.vercel.app"
-}));
-app.use(express.json({ limit: "20kb" }));
+app.use(cors());
+app.use(express.json({ limit: "2mb" }));
 app.use(rateLimit({ windowMs: 60000, limit: 120 }));
 
 const PORT = process.env.PORT || 3000;
@@ -66,7 +64,36 @@ CREATE TABLE IF NOT EXISTS settings (
   name TEXT PRIMARY KEY,
   value TEXT
 );
+CREATE TABLE IF NOT EXISTS credit_orders (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, quantity INTEGER NOT NULL,
+  unit_price_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS credit_ledger (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, delta INTEGER NOT NULL,
+  reason TEXT NOT NULL, created_at TEXT NOT NULL
+);
 `);
+
+const ENC_SECRET = process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
+function encryptKey(value) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', crypto.createHash('sha256').update(ENC_SECRET).digest(), iv);
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return [iv.toString('base64'), cipher.getAuthTag().toString('base64'), encrypted.toString('base64')].join('.');
+}
+function decryptKey(value) {
+  if (!value) return null;
+  const [iv, tag, data] = value.split('.');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', crypto.createHash('sha256').update(ENC_SECRET).digest(), Buffer.from(iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(data, 'base64')), decipher.final()]).toString('utf8');
+}
+try { db.exec('ALTER TABLE keys ADD COLUMN key_encrypted TEXT'); } catch {}
+try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'); } catch {}
+const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
+const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
 
 const hashKey = key =>
   crypto.createHash("sha256").update(key).digest("hex");
@@ -79,14 +106,15 @@ function createKey(label, expiresAt = null, userId = null) {
 
   db.prepare(`
     INSERT INTO keys
-    (id, key_hash, label, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?)
+    (id, key_hash, label, created_at, expires_at, key_encrypted)
+    VALUES (?, ?, ?, ?, ?, ?)
   `).run(
     id,
     hashKey(key),
     label || "",
     new Date().toISOString(),
-    expiresAt
+    expiresAt,
+    encryptKey(key)
   );
 
   return { id, key, label, expiresAt };
@@ -318,7 +346,7 @@ app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
   const users = db.prepare(`
     SELECT
       id, username, key_limit, access_until,
-      active, created_at
+      active, created_at, credits
     FROM users
     ORDER BY created_at DESC
   `).all();
@@ -427,7 +455,9 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
       ? null
       : Math.max(0, user.key_limit - generated.total),
     accessUntil: user.access_until,
-    active: !!user.active
+    active: !!user.active,
+    credits: user.credits || 0,
+    keyPriceCents: Number(setting("key_price_cents") || 50)
   });
 });
 
@@ -473,12 +503,11 @@ app.post(
       ).toISOString();
     }
 
-    const result = createKey(
-      `reseller:${user.id}:${user.username}`,
-      expiresAt
-    );
-
-    res.status(201).json(result);
+    const debit = db.prepare('UPDATE users SET credits = credits - 1 WHERE id = ? AND credits > 0').run(user.id);
+    if (!debit.changes) return res.status(403).json({ error: 'Você não tem créditos. Compre mais Keys pelo PIX.', code: 'NO_CREDITS' });
+    const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt);
+    db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -1, 'Geração de Key', new Date().toISOString());
+    res.status(201).json({ ...result, credits: user.credits - 1 });
   }
 );
 
@@ -503,7 +532,7 @@ app.get(
 // PIX - DONO CONFIGURA A CHAVE
 
 app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
-  const { pixKey } = req.body || {};
+  const { pixKey, pixCopyPaste = '', pixQrImage = '', keyPriceCents = 50 } = req.body || {};
 
   if (typeof pixKey !== "string" || pixKey.trim().length < 3) {
     return res.status(400).json({ error: "Chave Pix inválida." });
@@ -515,18 +544,26 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
     ON CONFLICT(name) DO UPDATE SET value = excluded.value
   `).run(pixKey.trim());
 
+  if (!Number.isInteger(Number(keyPriceCents)) || Number(keyPriceCents) < 1 || Number(keyPriceCents) > 100000) return res.status(400).json({ error: 'Preço por Key inválido.' });
+  if (pixQrImage && (!/^data:image\/(png|jpeg|webp);base64,/.test(pixQrImage) || pixQrImage.length > 1500000)) return res.status(400).json({ error: 'Imagem QR inválida ou muito grande.' });
+  saveSetting('pix_copy_paste', String(pixCopyPaste).trim());
+  saveSetting('pix_qr_image', pixQrImage);
+  saveSetting('key_price_cents', Number(keyPriceCents));
   res.json({ success: true });
 });
 
 // PIX - VER CHAVE CADASTRADA
 
 app.get("/pix", authenticate, (req, res) => {
-  const setting = db.prepare(
+  const pixSetting = db.prepare(
     "SELECT value FROM settings WHERE name = 'pix_key'"
   ).get();
 
   res.json({
-    pixKey: setting?.value || null
+    pixKey: pixSetting?.value || null,
+    pixCopyPaste: setting('pix_copy_paste') || '',
+    pixQrImage: setting('pix_qr_image') || '',
+    keyPriceCents: Number(setting('key_price_cents') || 50)
   });
 });
 
@@ -647,6 +684,47 @@ app.patch(
     res.json({ success: true });
   }
 );
+
+// COMPRA DE CRÉDITOS POR PIX (APROVAÇÃO MANUAL)
+app.post('/credits/orders', authenticate, resellerOnly, (req, res) => {
+  const quantity = Number(req.body?.quantity);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) return res.status(400).json({ error: 'Quantidade inválida.' });
+  const unit = Number(setting('key_price_cents') || 50);
+  const id = crypto.randomUUID();
+  db.prepare(`INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at) VALUES(?,?,?,?,?,?)`).run(id, req.reseller.id, quantity, unit, quantity * unit, new Date().toISOString());
+  res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents: quantity * unit, status: 'pending' });
+});
+app.get('/owner/credit-orders', authenticate, ownerOnly, (req, res) => {
+  const orders = db.prepare(`SELECT o.*,u.username FROM credit_orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all();
+  res.json({ orders });
+});
+app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
+  const { action } = req.body || {};
+  if (!['approve','reject'].includes(action)) return res.status(400).json({ error: 'Ação inválida.' });
+  const order = db.prepare('SELECT * FROM credit_orders WHERE id=?').get(req.params.id);
+  if (!order || order.status !== 'pending') return res.status(404).json({ error: 'Pedido não encontrado ou já processado.' });
+  const tx = db.transaction(() => {
+    db.prepare('UPDATE credit_orders SET status=? WHERE id=?').run(action === 'approve' ? 'approved' : 'rejected', order.id);
+    if (action === 'approve') {
+      db.prepare('UPDATE users SET credits=credits+? WHERE id=?').run(order.quantity, order.user_id);
+      db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), order.user_id, order.quantity, 'Compra PIX aprovada', new Date().toISOString());
+    }
+  }); tx(); res.json({ success: true });
+});
+app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
+  res.json({ keys });
+});
+app.post('/owner/users/:id/credits', authenticate, ownerOnly, (req, res) => {
+  const amount = Number(req.body?.amount);
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) return res.status(400).json({error:'Quantidade inválida.'});
+  const tx = db.transaction(() => {
+    const result = db.prepare('UPDATE users SET credits=MAX(0,credits+?) WHERE id=?').run(amount, req.params.id);
+    if (result.changes) db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), req.params.id, amount, 'Ajuste manual do administrador', new Date().toISOString());
+    return result.changes;
+  });
+  const changed = tx(); if (!changed) return res.status(404).json({error:'Usuário não encontrado.'}); res.json({success:true});
+});
 
 // VALIDAÇÃO ANTIGA DE KEYS
 
