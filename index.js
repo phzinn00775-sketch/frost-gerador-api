@@ -630,7 +630,6 @@ app.post(
     }
   }
 );
-```
 
 // REVENDEDOR - LISTAR SUAS KEYS
 
