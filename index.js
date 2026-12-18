@@ -196,33 +196,13 @@ app.post("/auth/login", async (req, res) => {
     if (!username || !password) {
       return res.status(400).json({ error: "Informe usuário e senha." });
     }
-
-    // LOGIN DO DONO
-
-    if (
-      username === OWNER_USERNAME &&
-      password === OWNER_PASSWORD
-    ) {
-      const token = generateToken({
-        id: "owner",
-        username: OWNER_USERNAME,
-        role: "owner"
-      });
-
-      return res.json({
-        token,
-        role: "owner",
-        username: OWNER_USERNAME
-      });
-    }
-
     // LOGIN DO REVENDEDOR
 
     const user = db.prepare(
       "SELECT * FROM users WHERE username = ?"
     ).get(username);
 
-    if (!user || !user.active) {
+    if (!user) {
       return res.status(401).json({ error: "Usuário ou senha incorretos." });
     }
 
@@ -235,7 +215,19 @@ app.post("/auth/login", async (req, res) => {
       return res.status(401).json({ error: "Usuário ou senha incorretos." });
     }
 
-    const token = generateToken({
+    if (!user.active) {
+      return res.status(403).json({
+        error: "Sua conta está bloqueada. É necessário realizar o pagamento.",
+        code: "ACCOUNT_BLOCKED",
+        username: user.username,
+        pix: {
+          pixKey: setting("pix_key") || "",
+          pixCopyPaste: setting("pix_copy_paste") || "",
+          pixQrImage: setting("pix_qr_image") || ""
+        }
+      });
+    }
+      const token = generateToken({
       id: user.id,
       username: user.username,
       role: "reseller"
@@ -252,7 +244,64 @@ app.post("/auth/login", async (req, res) => {
     res.status(500).json({ error: "Erro ao realizar login." });
   }
 });
+// CADASTRO PÚBLICO
 
+app.post("/auth/register", async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+
+    if (
+      typeof username !== "string" ||
+      !/^[a-zA-Z0-9_-]{3,30}$/.test(username)
+    ) {
+      return res.status(400).json({
+        error: "Usuário deve ter de 3 a 30 caracteres."
+      });
+    }
+
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({
+        error: "A senha deve ter pelo menos 8 caracteres."
+      });
+    }
+
+    const exists = db.prepare(
+      "SELECT id FROM users WHERE username = ?"
+    ).get(username);
+
+    if (exists) {
+      return res.status(409).json({
+        error: "Esse usuário já existe."
+      });
+    }
+
+    const id = crypto.randomUUID();
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    db.prepare(`
+      INSERT INTO users
+      (id, username, password_hash, key_limit, access_until, active, created_at)
+      VALUES (?, ?, ?, NULL, NULL, 1, ?)
+    `).run(
+      id,
+      username,
+      passwordHash,
+      new Date().toISOString()
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Conta criada com sucesso. Compre créditos para gerar Keys.",
+      username
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      error: "Erro ao criar conta."
+    });
+  }
+});
 // DONO - CRIAR REVENDEDOR
 
 app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
