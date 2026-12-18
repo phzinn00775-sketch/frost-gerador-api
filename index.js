@@ -509,7 +509,7 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     keyPriceCents: Number(setting("key_price_cents") || 50)
   });
 });
-```js
+
 // REVENDEDOR - GERAR KEY
 
 app.post(
