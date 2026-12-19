@@ -413,8 +413,14 @@ app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
 app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
   const users = db.prepare(`
     SELECT
-      id, username, key_limit, access_until,
-      active, created_at, credits
+      id,
+      username,
+      key_limit,
+      access_until,
+      active,
+      created_at,
+      credits,
+      credits_unlimited
     FROM users
     ORDER BY created_at DESC
   `).all();
@@ -429,13 +435,13 @@ app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
     return {
       ...user,
       generated: generated.total,
-      unlimited: user.key_limit === null
+      unlimited: user.key_limit === null,
+      creditsUnlimited: !!user.credits_unlimited
     };
   });
 
   res.json({ resellers: result });
 });
-
 // DONO - EDITAR REVENDEDOR
 
 app.patch("/owner/resellers/:id", authenticate, ownerOnly, (req, res) => {
