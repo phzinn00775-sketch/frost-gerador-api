@@ -606,7 +606,6 @@ app.post(
 
   return result;
 });
-    });
 
     try {
       const result = generateTransaction();
