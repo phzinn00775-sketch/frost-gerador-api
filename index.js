@@ -325,13 +325,15 @@ app.post("/auth/register", async (req, res) => {
 
 app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
   try {
-    const {
-      username,
-      password,
-      limit = 10,
-      unlimited = false,
-      accessDays = null
-    } = req.body || {};
+   const {
+  username,
+  password,
+  limit = 10,
+  unlimited = false,
+  accessDays = null,
+  credits = 0,
+  creditsUnlimited = false
+} = req.body || {};
 
     if (
       typeof username !== "string" ||
