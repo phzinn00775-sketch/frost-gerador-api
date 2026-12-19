@@ -379,18 +379,29 @@ if (
     const passwordHash = await bcrypt.hash(password, 12);
     const id = crypto.randomUUID();
 
-    db.prepare(`
-      INSERT INTO users
-      (id, username, password_hash, key_limit, access_until, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      username,
-      passwordHash,
-      keyLimit,
-      accessUntil,
-      new Date().toISOString()
-    );
+ db.prepare(`
+  INSERT INTO users
+  (
+    id,
+    username,
+    password_hash,
+    key_limit,
+    access_until,
+    created_at,
+    credits,
+    credits_unlimited
+  )
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`).run(
+  id,
+  username,
+  passwordHash,
+  keyLimit,
+  accessUntil,
+  new Date().toISOString(),
+  initialCredits,
+  creditsUnlimited ? 1 : 0
+);  
 
     res.status(201).json({
       success: true,
