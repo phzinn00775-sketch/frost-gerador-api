@@ -573,35 +573,39 @@ app.post(
       ).toISOString();
     }
 
-    const generateTransaction = db.transaction(() => {
-      const debit = db.prepare(`
-        UPDATE users
-        SET credits = credits - 1
-        WHERE id = ? AND credits > 0
-      `).run(user.id);
+ const generateTransaction = db.transaction(() => {
 
-      if (!debit.changes) {
-        throw new Error("NO_CREDITS");
-      }
+  if (!user.credits_unlimited) {
+    const debit = db.prepare(`
+      UPDATE users
+      SET credits = credits - 1
+      WHERE id = ? AND credits > 0
+    `).run(user.id);
 
-      const result = createKey(
-        `reseller:${user.id}:${user.username}`,
-        expiresAt
-      );
+    if (!debit.changes) {
+      throw new Error("NO_CREDITS");
+    }
 
-      db.prepare(`
-        INSERT INTO credit_ledger
-        (id, user_id, delta, reason, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        crypto.randomUUID(),
-        user.id,
-        -1,
-        "Geração de Key",
-        new Date().toISOString()
-      );
+    db.prepare(`
+      INSERT INTO credit_ledger
+      (id, user_id, delta, reason, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      crypto.randomUUID(),
+      user.id,
+      -1,
+      "Geração de Key",
+      new Date().toISOString()
+    );
+  }
 
-      return result;
+  const result = createKey(
+    `reseller:${user.id}:${user.username}`,
+    expiresAt
+  );
+
+  return result;
+});
     });
 
     try {
