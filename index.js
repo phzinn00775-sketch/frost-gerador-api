@@ -838,14 +838,58 @@ app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
   res.json({ keys });
 });
 app.post('/owner/users/:id/credits', authenticate, ownerOnly, (req, res) => {
+  const { unlimited } = req.body || {};
+
+  if (typeof unlimited === 'boolean') {
+    const result = db.prepare(
+      'UPDATE users SET credits_unlimited = ? WHERE id = ?'
+    ).run(unlimited ? 1 : 0, req.params.id);
+
+    if (!result.changes) {
+      return res.status(404).json({ error: 'Usuário não encontrado.' });
+    }
+
+    return res.json({
+      success: true,
+      unlimited
+    });
+  }
+
   const amount = Number(req.body?.amount);
-  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) return res.status(400).json({error:'Quantidade inválida.'});
+
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) {
+    return res.status(400).json({ error: 'Quantidade inválida.' });
+  }
+
   const tx = db.transaction(() => {
-    const result = db.prepare('UPDATE users SET credits=MAX(0,credits+?) WHERE id=?').run(amount, req.params.id);
-    if (result.changes) db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), req.params.id, amount, 'Ajuste manual do administrador', new Date().toISOString());
+    const result = db.prepare(
+      'UPDATE users SET credits=MAX(0,credits+?) WHERE id=?'
+    ).run(amount, req.params.id);
+
+    if (result.changes) {
+      db.prepare(`
+        INSERT INTO credit_ledger
+        (id,user_id,delta,reason,created_at)
+        VALUES(?,?,?,?,?)
+      `).run(
+        crypto.randomUUID(),
+        req.params.id,
+        amount,
+        'Ajuste manual do administrador',
+        new Date().toISOString()
+      );
+    }
+
     return result.changes;
   });
-  const changed = tx(); if (!changed) return res.status(404).json({error:'Usuário não encontrado.'}); res.json({success:true});
+
+  const changed = tx();
+
+  if (!changed) {
+    return res.status(404).json({ error: 'Usuário não encontrado.' });
+  }
+
+  res.json({ success: true });
 });
 
 // VALIDAÇÃO ANTIGA DE KEYS
