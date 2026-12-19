@@ -350,14 +350,17 @@ app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
       });
     }
 
-    const keyLimit = unlimited ? null : Number(limit);
+const initialCredits = Number(credits);
 
-    if (
-      !unlimited &&
-      (!Number.isInteger(keyLimit) || keyLimit < 1 || keyLimit > 100000)
-    ) {
-      return res.status(400).json({ error: "Limite inválido." });
-    }
+if (
+  !Number.isInteger(initialCredits) ||
+  initialCredits < 0 ||
+  initialCredits > 100000
+) {
+  return res.status(400).json({
+    error: "Quantidade de créditos inválida."
+  });
+}  
 
     let accessUntil = null;
 
