@@ -518,6 +518,7 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     username: user.username,
     limit: user.key_limit,
     unlimited: user.key_limit === null,
+    creditsUnlimited: !!user.credits_unlimited,
     generated: generated.total,
     remaining: user.key_limit === null
       ? null
@@ -528,7 +529,6 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     keyPriceCents: Number(setting("key_price_cents") || 50)
   });
 });
-
 // REVENDEDOR - GERAR KEY
 
 app.post(
