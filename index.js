@@ -92,7 +92,9 @@ function decryptKey(value) {
 }
 try { db.exec('ALTER TABLE keys ADD COLUMN key_encrypted TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'); } catch {}
-const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
+try {
+  db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0');
+} catch {}const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
 const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
 
 const hashKey = key =>
