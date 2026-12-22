@@ -325,16 +325,17 @@ app.post("/auth/register", async (req, res) => {
 
 app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
   try {
-const keyLimit = unlimited ? null : Number(limit);
+const {
+  username,
+  password,
+  limit = 10,
+  unlimited = false,
+  accessDays = null,
+  credits = 0,
+  creditsUnlimited = false
+} = req.body || {};
 
-if (
-  keyLimit !== null &&
-  (!Number.isInteger(keyLimit) || keyLimit < 1 || keyLimit > 100000)
-) {
-  return res.status(400).json({
-    error: "Limite de Keys inválido."
-  });
-}  
+const keyLimit = unlimited ? null : Number(limit);
     if (
       typeof username !== "string" ||
       !/^[a-zA-Z0-9_-]{3,30}$/.test(username)
