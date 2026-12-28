@@ -1,44 +1,248 @@
 <!doctype html>
+<!DOCTYPE html>
+
 <html lang="pt-BR">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#090909">
-  <title>EQUIP GENERATION</title>
-  <link rel="stylesheet" href="style.css">
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<meta content="#090909" name="theme-color"/>
+<title>EQUIP GENERATION</title>
+<link href="style.css" rel="stylesheet"/>
 </head>
 <body>
-  <div class="glow glow-one"></div><div class="glow glow-two"></div>
-  <header class="topbar">
-    <a class="brand" href="#"><span class="brand-mark">E</span><span>EQUIP <b>GENERATION</b></span></a>
-    <span class="online"><i></i> SISTEMA ONLINE</span>
-  </header>
-
-  <main class="hero">
-    <div class="eyebrow"><span></span> SISTEMA DE AUTENTICAÇÃO</div>
-    <h1>ACESSO <em>EXCLUSIVO</em></h1>
-    <p class="subtitle">Insira sua key para validar o acesso ao sistema.</p>
-
-    <section class="panel">
-      <div class="panel-heading">
-        <div class="lock-icon">⌑</div>
-        <div><h2>VALIDAR KEY</h2><p>Autenticação segura</p></div>
-      </div>
-      <form id="key-form">
-        <label for="key-input">SUA KEY</label>
-        <div class="input-wrap">
-          <span class="key-symbol">⌘</span>
-          <input id="key-input" type="text" placeholder="Digite sua key aqui..." autocomplete="off" required>
-        </div>
-        <button id="submit-button" type="submit"><span>VALIDAR ACESSO</span><b>→</b></button>
-      </form>
-      <div id="result" class="result" role="status" aria-live="polite">Aguardando validação da key.</div>
-      <div class="panel-foot"><span>● CONEXÃO PROTEGIDA</span><span>API EQUIP</span></div>
-    </section>
-    <div class="note"><span>✦</span> Não compartilhe sua key com outras pessoas.</div>
-  </main>
-
-  <footer>© <span id="year"></span> EQUIP GENERATION. TODOS OS DIREITOS RESERVADOS.</footer>
-  <script src="app.js"></script>
+<div class="glow glow-one"></div>
+<div class="glow glow-two"></div>
+<header class="topbar">
+<a class="brand" href="#">
+<span class="brand-mark">E</span>
+<span>EQUIP <b>GENERATION</b></span>
+</a>
+<span class="online"><i></i> SISTEMA ONLINE</span>
+</header>
+<main class="hero">
+<!-- LOGIN -->
+<section id="login-screen">
+<div class="eyebrow"><span></span> SISTEMA DE AUTENTICAÇÃO</div>
+<h1>ACESSO <em>EXCLUSIVO</em></h1>
+<p class="subtitle">Entre com seu usuário e senha para continuar.</p>
+<section class="panel">
+<div class="panel-heading">
+<div class="lock-icon">⌑</div>
+<div>
+<h2>FAZER LOGIN</h2>
+<p>Área administrativa e revendedores</p>
+</div>
+</div>
+<form id="login-form">
+<label for="username">USUÁRIO</label>
+<div class="input-wrap">
+<input autocomplete="username" id="username" placeholder="Seu usuário" required="" type="text"/>
+</div>
+<label for="password">SENHA</label>
+<div class="input-wrap">
+<input autocomplete="current-password" id="password" placeholder="Sua senha" required="" type="password"/>
+</div>
+<button id="login-button" type="submit">
+<span>ENTRAR NO SISTEMA</span><b>→</b>
+</button>
+</form>
+<div class="result" id="login-result" role="status"></div>
+<p class="register-switch">Ainda não tem conta? <button class="text-button" id="show-register" type="button">CRIAR CONTA</button></p>
+<div class="panel-foot">
+<span>● CONEXÃO PROTEGIDA</span>
+<span>API EQUIP</span>
+</div>
+</section>
+</section>
+<section class="panel" hidden="" id="register-screen">
+<div class="eyebrow"><span></span> NOVO CADASTRO</div>
+<h2>CRIAR CONTA</h2>
+<p class="subtitle">Crie seu acesso gratuitamente. Para gerar Keys, compre créditos pelo Pix.</p>
+<form id="register-form">
+<label for="register-username">USUÁRIO</label>
+<input autocomplete="username" id="register-username" maxlength="30" minlength="3" pattern="[A-Za-z0-9_-]+" placeholder="Escolha um usuário" required="" type="text"/>
+<label for="register-password">SENHA</label>
+<input autocomplete="new-password" id="register-password" maxlength="100" minlength="8" placeholder="Mínimo de 8 caracteres" required="" type="password"/>
+<label for="register-password-confirm">CONFIRMAR SENHA</label>
+<input autocomplete="new-password" id="register-password-confirm" maxlength="100" minlength="8" placeholder="Digite a senha novamente" required="" type="password"/>
+<button type="submit">CRIAR MINHA CONTA</button>
+</form>
+<div class="result" id="register-result" role="status"></div>
+<button class="text-button" id="back-to-login" type="button">VOLTAR AO LOGIN</button>
+</section>
+<section class="panel" hidden="" id="blocked-payment-screen">
+<div class="eyebrow"><span></span> PAGAMENTO PIX</div>
+<h2>CONTA BLOQUEADA</h2>
+<p>Olá, <strong id="blocked-payment-user"></strong>. Sua conta está bloqueada. Para solicitar a liberação, realize o pagamento Pix abaixo.</p>
+<img alt="QR Code Pix" hidden="" id="blocked-payment-qr" style="display:block;max-width:240px;width:100%;margin:18px auto"/>
+<label for="blocked-payment-copy">PIX COPIA E COLA</label>
+<textarea id="blocked-payment-copy" readonly="" rows="4" style="width:100%;resize:vertical"></textarea>
+<button id="blocked-payment-copy-button" type="button">COPIAR PIX</button>
+<p class="result" id="blocked-payment-status">A liberação acontece após a confirmação manual do administrador.</p>
+<button id="blocked-payment-back" type="button">VOLTAR AO LOGIN</button>
+</section>
+<!-- PAINEL DO DONO -->
+<section class="dashboard-screen" hidden="" id="owner-screen">
+<div class="eyebrow"><span></span> PAINEL ADMINISTRATIVO</div>
+<h1>PAINEL <em>DO DONO</em></h1>
+<p class="subtitle">Gerencie seus revendedores e pagamentos.</p>
+<section class="panel dashboard-shell"><aside class="dashboard-sidebar"><div class="sidebar-brand">EQUIP GENERATION</div><a href="#owner-overview">Painel</a><a href="#owner-resellers">Revendedores</a><a href="#owner-payments">Pagamentos</a><a href="#owner-pix">Configurar PIX</a><a href="#owner-credits">Pedidos de crédito</a><a href="#owner-keys">Consultar Keys</a><a href="#owner-logout">Sair</a></aside><div class="dashboard-content">
+<div class="panel-heading">
+<div>
+<h2>GERENCIAMENTO</h2>
+<p>Administração do sistema</p>
+</div>
+</div>
+<button id="show-create-reseller">ADICIONAR REVENDEDOR</button>
+<div hidden="" id="create-reseller-area">
+<h3>NOVO REVENDEDOR</h3>
+<form id="create-reseller-form">
+<label for="new-username">USUÁRIO</label>
+<input id="new-username" required="" type="text"/>
+<label for="new-password">SENHA</label>
+<input id="new-password" minlength="8" required="" type="password"/>
+<label for="new-limit">LIMITE DE KEYS</label>
+<select id="new-limit">
+<option value="10">10 keys</option>
+<option value="20">20 keys</option>
+<option value="50">50 keys</option>
+<option value="100">100 keys</option>
+<option value="500">500 keys</option>
+<option value="unlimited">Ilimitado</option>
+</select>
+<label for="new-access-days">TEMPO DE ACESSO</label>
+<select id="new-access-days">
+<option value="7">7 dias</option>
+<option value="15">15 dias</option>
+<option selected="" value="30">30 dias</option>
+<option value="60">60 dias</option>
+<option value="90">90 dias</option>
+<option value="unlimited">Sem vencimento</option>
+</select>
+<button type="submit">CRIAR REVENDEDOR</button>
+</form>
+<div class="result" id="create-reseller-result"></div>
+</div>
+<hr/>
+<h3 id="owner-overview">REVENDEDORES</h3>
+<div id="reseller-list">Carregando revendedores...</div>
+<hr/>
+<h3 id="owner-resellers">PAGAMENTOS PENDENTES</h3>
+<div id="payment-list">Carregando pagamentos...</div>
+<hr/>
+<h3 id="owner-payments">CONFIGURAÇÃO PIX</h3>
+<form id="pix-form">
+<label for="pix-key">SUA CHAVE PIX</label>
+<input id="pix-key" placeholder="Digite sua chave Pix" type="text"/>
+<label for="pix-copy-paste">PIX COPIA E COLA</label>
+<textarea id="pix-copy-paste" placeholder="Cole o código PIX" rows="3"></textarea>
+<label for="key-price">PREÇO POR KEY (R$)</label>
+<input id="key-price" min="0.01" step="0.01" type="number" value="0.50"/>
+<label for="pix-qr-file">IMAGEM DO QR CODE</label>
+<input accept="image/png,image/jpeg,image/webp" id="pix-qr-file" type="file"/>
+<button type="submit">SALVAR CONFIGURAÇÕES PIX</button>
+</form>
+<h3 id="owner-pix">PEDIDOS DE CRÉDITOS</h3><div id="credit-order-list">Carregando...</div>
+<h3 id="owner-credits">CONSULTAR KEYS GERADAS</h3><button id="load-all-keys" type="button">VER TODAS AS KEYS</button><div id="all-keys-list"></div>
+<div class="result" id="pix-result"></div>
+<button id="owner-logout" type="button">SAIR DA CONTA</button>
+</div></section>
+</section>
+<!-- PAINEL DO REVENDEDOR -->
+<section class="dashboard-screen" hidden="" id="reseller-screen">
+<div class="eyebrow"><span></span> ÁREA DO REVENDEDOR</div>
+<h1>GERADOR <em>DE KEYS</em></h1>
+<p class="subtitle">Gerencie suas keys e seu acesso.</p>
+<section class="panel dashboard-shell"><aside class="dashboard-sidebar"><div class="sidebar-brand">EQUIP GENERATION</div><a href="#reseller-overview">Painel</a><a href="#reseller-buy">Comprar créditos</a><a href="#reseller-generate">Gerar Keys</a><a href="#reseller-keys">Minhas Keys</a><a href="#reseller-renew">Renovar acesso</a><a href="#reseller-logout">Sair</a></aside><div class="dashboard-content">
+<div class="panel-heading">
+<div>
+<h2>MINHA CONTA</h2>
+<p id="reseller-username">Carregando...</p>
+</div>
+</div>
+<div class="account-info">
+<p>Créditos disponíveis: <strong id="reseller-credits">0</strong></p>
+<p>Limite: <strong id="reseller-limit">-</strong></p>
+<p>Keys geradas: <strong id="reseller-generated">-</strong></p>
+<p>Restantes: <strong id="reseller-remaining">-</strong></p>
+<p>Vencimento: <strong id="reseller-expiration">-</strong></p>
+</div>
+<hr/>
+<h3 id="reseller-overview">COMPRAR CRÉDITOS DE KEYS</h3>
+<p>Preço por Key: <strong id="unit-key-price">R$ 0,50</strong></p>
+<form id="buy-credits-form">
+<label for="credit-quantity">QUANTIDADE DE KEYS</label>
+<input id="credit-quantity" max="10000" min="1" required="" type="number" value="10"/>
+<p>Total: <strong id="credit-total">R$ 5,00</strong></p>
+<button type="submit">GERAR PEDIDO PIX</button>
+</form>
+<div class="result" id="credit-buy-result"></div>
+<div hidden="" id="credit-pix-area"><img alt="QR Code PIX" id="reseller-qr" style="max-width:220px"/><p id="reseller-copy-paste"></p><button id="copy-credit-pix" type="button">COPIAR PIX</button><p>Após pagar, aguarde a aprovação manual do administrador.</p></div>
+<hr/>
+<h3 id="reseller-buy">GERAR NOVA KEY</h3>
+<form id="generate-key-form">
+<label for="key-expiration">VALIDADE DA KEY</label>
+<select id="key-expiration">
+<option value="1h">1 hora</option>
+<option value="1">1 dia</option>
+<option value="7">7 dias</option>
+<option value="15">15 dias</option>
+<option value="30">30 dias</option>
+<option value="60">60 dias</option>
+<option value="90">90 dias</option>
+<option value="unlimited">Sem vencimento</option>
+</select>
+<button type="submit">GERAR KEY</button>
+</form>
+<div class="result" id="generated-key" role="status"></div>
+<hr/>
+<h3 id="reseller-generate">MINHAS KEYS</h3>
+<div id="my-keys-list">Carregando keys...</div>
+<hr/>
+<h3 id="reseller-keys">RENOVAR ACESSO</h3>
+<p>Solicite a renovação do seu acesso pelo Pix.</p>
+<div id="payment-area">
+<div id="payment-pix-key">Chave Pix não carregada.</div>
+<button id="copy-pix" type="button">COPIAR CHAVE PIX</button>
+<form id="payment-form">
+<label for="renewal-days">TEMPO DE RENOVAÇÃO</label>
+<select id="renewal-days">
+<option value="7">7 dias</option>
+<option value="15">15 dias</option>
+<option selected="" value="30">30 dias</option>
+<option value="60">60 dias</option>
+<option value="90">90 dias</option>
+</select>
+<button type="submit">JÁ REALIZEI O PAGAMENTO</button>
+</form>
+<div class="result" id="payment-result"></div>
+</div>
+<div hidden="" id="expired-screen">
+<h3>ACESSO EXPIRADO</h3>
+<p>Seu acesso ao gerador expirou. Solicite a renovação para continuar.</p>
+</div>
+<button id="reseller-logout" type="button">SAIR DA CONTA</button>
+</div></section>
+</section>
+</main>
+<div class="app-modal-backdrop" hidden="" id="app-modal">
+<section aria-labelledby="app-modal-title" aria-modal="true" class="app-modal-card" role="dialog">
+<div class="app-modal-accent"></div>
+<div class="app-modal-brand">EQUIP <b>GENERATION</b></div>
+<h2 id="app-modal-title">CONFIRMAR AÇÃO</h2>
+<p id="app-modal-description"></p>
+<form id="app-modal-form">
+<div id="app-modal-fields"></div>
+<div class="app-modal-actions">
+<button class="secondary-button" id="app-modal-cancel" type="button">CANCELAR</button>
+<button id="app-modal-confirm" type="submit">CONFIRMAR</button>
+</div>
+</form>
+</section>
+</div>
+<footer>
+    © <span id="year"></span> EQUIP GENERATION. TODOS OS DIREITOS RESERVADOS.
+  </footer>
+<script src="app.js"></script>
 </body>
 </html>
