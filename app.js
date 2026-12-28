@@ -653,6 +653,23 @@ $("load-all-keys").addEventListener('click', async () => {
   catch(e){appAlert(e.message)}
 });
 
+// DADOS COMPLETOS DO BACKUP DO GERADOR
+$("load-backup-data").addEventListener("click", async () => {
+  const status = $("backup-data-status");
+  const output = $("backup-data-output");
+  status.textContent = "Lendo os dados do gerador...";
+  try {
+    const data = await api("/owner/backup/data");
+    output.textContent = JSON.stringify(data, null, 2);
+    output.style.display = "block";
+    status.textContent = "Dados carregados: " + Object.entries(data.counts || {}).map(([name, count]) => name + " " + count).join(" • ") + ".";
+  } catch (error) {
+    status.textContent = "Não consegui carregar os dados: " + error.message;
+    output.style.display = "none";
+    output.textContent = "";
+  }
+});
+
 // TELA DE PAGAMENTO PARA CONTA BLOQUEADA
 $("blocked-payment-copy-button").addEventListener("click", async () => {
   const value = $("blocked-payment-copy").value;

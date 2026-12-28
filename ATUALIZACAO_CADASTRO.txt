@@ -1,0 +1,17 @@
+ATUALIZACAO EQUIP GENERATION - CADASTRO PUBLICO
+
+1. Substitua os arquivos index.html, app.js e style.css na raiz do repositório do site no GitHub.
+2. Aguarde o deploy do Vercel.
+3. Publique também a API: substitua o index.js no repositório frost-gerador-api e aguarde o deploy no Render.
+
+Fluxo:
+- Qualquer pessoa pode criar usuário e senha.
+- A conta nova começa com 0 créditos.
+- O usuário entra, escolhe quantas Keys quer comprar e gera um pedido Pix.
+- O administrador confere o pagamento e aprova o pedido no painel.
+- Só depois da aprovação os créditos são adicionados.
+- Cada Key gerada desconta 1 crédito.
+- A conta do dono continua acessando pelo login administrativo já configurado no Render.
+
+Preço inicial: R$ 0,50 por Key. O valor pode ser alterado na configuração Pix do painel ADMIN.
+A confirmação do pagamento é manual; não há confirmação bancária automática.

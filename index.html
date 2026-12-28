@@ -86,7 +86,7 @@
 <div class="eyebrow"><span></span> PAINEL ADMINISTRATIVO</div>
 <h1>PAINEL <em>DO DONO</em></h1>
 <p class="subtitle">Gerencie seus revendedores e pagamentos.</p>
-<section class="panel dashboard-shell"><aside class="dashboard-sidebar"><div class="sidebar-brand">EQUIP GENERATION</div><a href="#owner-overview">Painel</a><a href="#owner-resellers">Revendedores</a><a href="#owner-payments">Pagamentos</a><a href="#owner-pix">Configurar PIX</a><a href="#owner-credits">Pedidos de crédito</a><a href="#owner-keys">Consultar Keys</a><a href="#owner-logout">Sair</a></aside><div class="dashboard-content">
+<section class="panel dashboard-shell"><aside class="dashboard-sidebar"><div class="sidebar-brand">EQUIP GENERATION</div><a href="#owner-overview">Painel</a><a href="#owner-resellers">Revendedores</a><a href="#owner-payments">Pagamentos</a><a href="#owner-pix">Configurar PIX</a><a href="#owner-credits">Pedidos de crédito</a><a href="#owner-keys">Consultar Keys</a><a href="#owner-backup">Backup</a><a href="#owner-logout">Sair</a></aside><div class="dashboard-content">
 <div class="panel-heading">
 <div>
 <h2>GERENCIAMENTO</h2>
@@ -144,6 +144,12 @@
 </form>
 <h3 id="owner-pix">PEDIDOS DE CRÉDITOS</h3><div id="credit-order-list">Carregando...</div>
 <h3 id="owner-credits">CONSULTAR KEYS GERADAS</h3><button id="load-all-keys" type="button">VER TODAS AS KEYS</button><div id="all-keys-list"></div>
+<hr/>
+<h3 id="owner-backup">DADOS DO BACKUP</h3>
+<p>Leia no painel os revendedores, keys, validades, créditos, pagamentos e configurações restaurados do backup.</p>
+<button id="load-backup-data" type="button">LER TODOS OS DADOS</button>
+<div class="result" id="backup-data-status"></div>
+<pre id="backup-data-output" style="display:none;max-height:520px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;border-radius:12px;background:#090909;color:#e8e8e8"></pre>
 <div class="result" id="pix-result"></div>
 <button id="owner-logout" type="button">SAIR DA CONTA</button>
 </div></section>

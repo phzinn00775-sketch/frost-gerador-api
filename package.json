@@ -1,18 +1,8 @@
 {
-  "name": "frost-gerador-api",
-  "version": "2.1.0",
-  "description": "API EQUIP GENERATION com créditos e pagamentos PIX manuais",
-  "main": "index.js",
-  "scripts": {"start": "node index.js"},
-  "engines": {"node": "22.x"},
+  "name": "equip-generation-site",
+  "version": "1.0.0",
+  "private": true,
   "dependencies": {
-    "better-sqlite3": "^11.8.1",
-    "cors": "^2.8.5",
-    "express": "^4.21.2",
-    "express-rate-limit": "^7.5.0",
-    "helmet": "^8.0.0",
-    "bcryptjs": "^3.0.2",
-    "jsonwebtoken": "^9.0.2",
-    "qrcode": "^1.5.4"
+    "@vercel/speed-insights": "^2.1.1"
   }
 }
