@@ -197,7 +197,7 @@ const hashKey = key =>
 
 function createKey(label, expiresAt = null, userId = null) {
   const key =
-    "FROST-" + crypto.randomBytes(18).toString("hex").toUpperCase();
+    "PHZINNN-" + crypto.randomBytes(18).toString("hex").toUpperCase();
 
   const id = crypto.randomUUID();
 
@@ -870,6 +870,21 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
   const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
+});
+app.get("/owner/backup/data", authenticate, ownerOnly, (req, res) => {
+  try {
+    const snapshot = createDatabaseSnapshot();
+    const users = snapshot.tables.users.map(({ password_hash, ...user }) => ({ ...user, passwordProtected: Boolean(password_hash) }));
+    const keys = snapshot.tables.keys.map(key => ({ ...key, key: decryptKey(key.key_encrypted) }));
+    res.json({
+      createdAt: snapshot.createdAt,
+      counts: Object.fromEntries(Object.entries(snapshot.tables).map(([name, rows]) => [name, rows.length])),
+      tables: { ...snapshot.tables, users, keys }
+    });
+  } catch (error) {
+    console.error("Falha ao carregar dados do backup no painel:", error.message);
+    res.status(500).json({ error: "Não consegui ler os dados do backup." });
+  }
 });
 app.post('/owner/users/:id/credits', authenticate, ownerOnly, (req, res) => {
   const amount = Number(req.body?.amount);
