@@ -92,9 +92,8 @@ function decryptKey(value) {
 }
 try { db.exec('ALTER TABLE keys ADD COLUMN key_encrypted TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'); } catch {}
-try {
-  db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0');
-} catch {}const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
+try { db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0'); } catch {}
+const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
 const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
 
 const hashKey = key =>
@@ -189,6 +188,32 @@ app.get("/health", (req, res) => {
   });
 });
 
+// CADASTRO PUBLICO DE REVENDEDORES (contas começam com zero créditos)
+app.post("/auth/register", async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    if (typeof username !== "string" || !/^[a-zA-Z0-9_-]{3,30}$/.test(username.trim())) {
+      return res.status(400).json({ error: "O usuário deve ter de 3 a 30 caracteres (letras, números, _ ou -)." });
+    }
+    if (typeof password !== "string" || password.length < 8 || password.length > 100) {
+      return res.status(400).json({ error: "A senha deve ter entre 8 e 100 caracteres." });
+    }
+    const cleanUsername = username.trim();
+    if (cleanUsername.toLowerCase() === OWNER_USERNAME.toLowerCase()) {
+      return res.status(409).json({ error: "Esse usuário não está disponível." });
+    }
+    const passwordHash = await bcrypt.hash(password, 12);
+    const id = crypto.randomUUID();
+    db.prepare(`INSERT INTO users (id, username, password_hash, key_limit, access_until, active, created_at, credits, credits_unlimited) VALUES (?, ?, ?, NULL, NULL, 1, ?, 0)`)
+      .run(id, cleanUsername, passwordHash, new Date().toISOString());
+    return res.status(201).json({ success: true, message: "Conta criada! Entre e compre créditos para gerar Keys.", username: cleanUsername });
+  } catch (error) {
+    if (String(error.code).includes("SQLITE_CONSTRAINT")) return res.status(409).json({ error: "Esse usuário já existe." });
+    console.error(error);
+    return res.status(500).json({ error: "Não foi possível criar a conta." });
+  }
+});
+
 // LOGIN
 
 app.post("/auth/login", async (req, res) => {
@@ -198,25 +223,28 @@ app.post("/auth/login", async (req, res) => {
     if (!username || !password) {
       return res.status(400).json({ error: "Informe usuário e senha." });
     }
-// LOGIN DO ADMINISTRADOR
 
-if (
-  String(username).trim() === String(OWNER_USERNAME || "").trim() &&
-  String(password) === String(OWNER_PASSWORD || "")
-) {
-  const token = generateToken({
-    username: OWNER_USERNAME,
-    role: "owner"
-  });
+    // LOGIN DO DONO
 
-  return res.json({
-    token,
-    role: "owner",
-    username: OWNER_USERNAME
-  });
-}
+    if (
+      username === OWNER_USERNAME &&
+      password === OWNER_PASSWORD
+    ) {
+      const token = generateToken({
+        id: "owner",
+        username: OWNER_USERNAME,
+        role: "owner"
+      });
 
-// LOGIN DO REVENDEDOR
+      return res.json({
+        token,
+        role: "owner",
+        username: OWNER_USERNAME
+      });
+    }
+
+    // LOGIN DO REVENDEDOR
+
     const user = db.prepare(
       "SELECT * FROM users WHERE username = ?"
     ).get(username);
@@ -234,19 +262,31 @@ if (
       return res.status(401).json({ error: "Usuário ou senha incorretos." });
     }
 
+    // Conta bloqueada: cria uma cobrança pendente e mostra os dados Pix.
     if (!user.active) {
+      let payment = db.prepare(`SELECT * FROM payments WHERE user_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1`).get(user.id);
+      if (!payment) {
+        const paymentId = crypto.randomUUID();
+        db.prepare(`INSERT INTO payments (id, user_id, amount, renewal_days, created_at) VALUES (?, ?, ?, ?, ?)`).run(
+          paymentId, user.id, null, 30, new Date().toISOString()
+        );
+        payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(paymentId);
+      }
       return res.status(403).json({
-        error: "Sua conta está bloqueada. É necessário realizar o pagamento.",
         code: "ACCOUNT_BLOCKED",
+        error: "Sua conta está bloqueada. Faça o pagamento Pix para solicitar a liberação.",
         username: user.username,
+        paymentId: payment.id,
+        renewalDays: payment.renewal_days,
         pix: {
-          pixKey: setting("pix_key") || "",
-          pixCopyPaste: setting("pix_copy_paste") || "",
-          pixQrImage: setting("pix_qr_image") || ""
+          pixKey: setting('pix_key') || null,
+          pixCopyPaste: setting('pix_copy_paste') || '',
+          pixQrImage: setting('pix_qr_image') || ''
         }
       });
     }
-      const token = generateToken({
+
+    const token = generateToken({
       id: user.id,
       username: user.username,
       role: "reseller"
@@ -263,79 +303,19 @@ if (
     res.status(500).json({ error: "Erro ao realizar login." });
   }
 });
-// CADASTRO PÚBLICO
 
-app.post("/auth/register", async (req, res) => {
-  try {
-    const { username, password } = req.body || {};
-
-    if (
-      typeof username !== "string" ||
-      !/^[a-zA-Z0-9_-]{3,30}$/.test(username)
-    ) {
-      return res.status(400).json({
-        error: "Usuário deve ter de 3 a 30 caracteres."
-      });
-    }
-
-    if (typeof password !== "string" || password.length < 8) {
-      return res.status(400).json({
-        error: "A senha deve ter pelo menos 8 caracteres."
-      });
-    }
-
-    const exists = db.prepare(
-      "SELECT id FROM users WHERE username = ?"
-    ).get(username);
-
-    if (exists) {
-      return res.status(409).json({
-        error: "Esse usuário já existe."
-      });
-    }
-
-    const id = crypto.randomUUID();
-    const passwordHash = await bcrypt.hash(password, 12);
-
-    db.prepare(`
-      INSERT INTO users
-      (id, username, password_hash, key_limit, access_until, active, created_at)
-      VALUES (?, ?, ?, NULL, NULL, 1, ?)
-    `).run(
-      id,
-      username,
-      passwordHash,
-      new Date().toISOString()
-    );
-
-    res.status(201).json({
-      success: true,
-      message: "Conta criada com sucesso. Compre créditos para gerar Keys.",
-      username
-    });
-
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({
-      error: "Erro ao criar conta."
-    });
-  }
-});
 // DONO - CRIAR REVENDEDOR
 
 app.post("/owner/resellers", authenticate, ownerOnly, async (req, res) => {
   try {
-const {
-  username,
-  password,
-  limit = 10,
-  unlimited = false,
-  accessDays = null,
-  credits = 0,
-  creditsUnlimited = false
-} = req.body || {};
+    const {
+      username,
+      password,
+      limit = 10,
+      unlimited = false,
+      accessDays = null
+    } = req.body || {};
 
-const keyLimit = unlimited ? null : Number(limit);
     if (
       typeof username !== "string" ||
       !/^[a-zA-Z0-9_-]{3,30}$/.test(username)
@@ -351,17 +331,14 @@ const keyLimit = unlimited ? null : Number(limit);
       });
     }
 
-const initialCredits = Number(credits);
+    const keyLimit = unlimited ? null : Number(limit);
 
-if (
-  !Number.isInteger(initialCredits) ||
-  initialCredits < 0 ||
-  initialCredits > 100000
-) {
-  return res.status(400).json({
-    error: "Quantidade de créditos inválida."
-  });
-}  
+    if (
+      !unlimited &&
+      (!Number.isInteger(keyLimit) || keyLimit < 1 || keyLimit > 100000)
+    ) {
+      return res.status(400).json({ error: "Limite inválido." });
+    }
 
     let accessUntil = null;
 
@@ -380,29 +357,18 @@ if (
     const passwordHash = await bcrypt.hash(password, 12);
     const id = crypto.randomUUID();
 
- db.prepare(`
-  INSERT INTO users
-  (
-    id,
-    username,
-    password_hash,
-    key_limit,
-    access_until,
-    created_at,
-    credits,
-    credits_unlimited
-  )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-`).run(
-  id,
-  username,
-  passwordHash,
-  keyLimit,
-  accessUntil,
-  new Date().toISOString(),
-  initialCredits,
-  creditsUnlimited ? 1 : 0
-);  
+    db.prepare(`
+      INSERT INTO users
+      (id, username, password_hash, key_limit, access_until, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      username,
+      passwordHash,
+      keyLimit,
+      accessUntil,
+      new Date().toISOString()
+    );
 
     res.status(201).json({
       success: true,
@@ -430,14 +396,8 @@ if (
 app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
   const users = db.prepare(`
     SELECT
-      id,
-      username,
-      key_limit,
-      access_until,
-      active,
-      created_at,
-      credits,
-      credits_unlimited
+      id, username, key_limit, access_until,
+      active, created_at, credits, credits_unlimited
     FROM users
     ORDER BY created_at DESC
   `).all();
@@ -451,14 +411,15 @@ app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
 
     return {
       ...user,
+      creditsUnlimited: !!user.credits_unlimited,
       generated: generated.total,
-      unlimited: user.key_limit === null,
-      creditsUnlimited: !!user.credits_unlimited
+      unlimited: user.key_limit === null
     };
   });
 
   res.json({ resellers: result });
 });
+
 // DONO - EDITAR REVENDEDOR
 
 app.patch("/owner/resellers/:id", authenticate, ownerOnly, (req, res) => {
@@ -541,7 +502,6 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     username: user.username,
     limit: user.key_limit,
     unlimited: user.key_limit === null,
-    creditsUnlimited: !!user.credits_unlimited,
     generated: generated.total,
     remaining: user.key_limit === null
       ? null
@@ -549,9 +509,11 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     accessUntil: user.access_until,
     active: !!user.active,
     credits: user.credits || 0,
+    creditsUnlimited: !!user.credits_unlimited,
     keyPriceCents: Number(setting("key_price_cents") || 50)
   });
 });
+
 // REVENDEDOR - GERAR KEY
 
 app.post(
@@ -578,84 +540,34 @@ app.post(
       });
     }
 
-    const { expiresInDays = null } = req.body || {};
+    const { expiresInDays = null, expiresInHours = null } = req.body || {};
 
     let expiresAt = null;
 
-    if (expiresInDays !== null) {
+    if (expiresInDays !== null && expiresInHours !== null) {
+      return res.status(400).json({ error: "Informe validade em dias ou em horas, não as duas." });
+    }
+    if (expiresInHours !== null) {
+      const hours = Number(expiresInHours);
+      if (!Number.isInteger(hours) || hours < 1 || hours > 87600) {
+        return res.status(400).json({ error: "Validade da key inválida. Use de 1 a 87600 horas." });
+      }
+      expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
+    } else if (expiresInDays !== null) {
       const days = Number(expiresInDays);
-
       if (!Number.isInteger(days) || days < 1 || days > 3650) {
-        return res.status(400).json({
-          error: "Validade da key inválida."
-        });
+        return res.status(400).json({ error: "Validade da key inválida." });
       }
-
-      expiresAt = new Date(
-        Date.now() + days * 86400000
-      ).toISOString();
+      expiresAt = new Date(Date.now() + days * 86400000).toISOString();
     }
 
- const generateTransaction = db.transaction(() => {
-
-  if (!user.credits_unlimited) {
-    const debit = db.prepare(`
-      UPDATE users
-      SET credits = credits - 1
-      WHERE id = ? AND credits > 0
-    `).run(user.id);
-
-    if (!debit.changes) {
-      throw new Error("NO_CREDITS");
+    if (!user.credits_unlimited) {
+      const debit = db.prepare('UPDATE users SET credits = credits - 1 WHERE id = ? AND credits > 0').run(user.id);
+      if (!debit.changes) return res.status(403).json({ error: 'Você não tem créditos. Compre mais Keys pelo PIX.', code: 'NO_CREDITS' });
+      db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -1, 'Geração de Key', new Date().toISOString());
     }
-
-    db.prepare(`
-      INSERT INTO credit_ledger
-      (id, user_id, delta, reason, created_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(
-      crypto.randomUUID(),
-      user.id,
-      -1,
-      "Geração de Key",
-      new Date().toISOString()
-    );
-  }
-
-  const result = createKey(
-    `reseller:${user.id}:${user.username}`,
-    expiresAt
-  );
-
-  return result;
-});
-
-    try {
-      const result = generateTransaction();
-
-      const updatedUser = db.prepare(
-        "SELECT credits FROM users WHERE id = ?"
-      ).get(user.id);
-
-      res.status(201).json({
-        ...result,
-        credits: updatedUser.credits
-      });
-
-    } catch (error) {
-      if (error.message === "NO_CREDITS") {
-        return res.status(403).json({
-          error: "Você não tem créditos. Compre mais Keys pelo PIX.",
-          code: "NO_CREDITS"
-        });
-      }
-
-      console.error(error);
-
-res.status(500).json({
-  error: "Erro ao gerar Key."
-});
-    }
+    const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt);
+    res.status(201).json({ ...result, credits: user.credits_unlimited ? null : user.credits - 1, creditsUnlimited: !!user.credits_unlimited });
   }
 );
 
@@ -864,58 +776,21 @@ app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
   res.json({ keys });
 });
 app.post('/owner/users/:id/credits', authenticate, ownerOnly, (req, res) => {
-  const { unlimited } = req.body || {};
-
-  if (typeof unlimited === 'boolean') {
-    const result = db.prepare(
-      'UPDATE users SET credits_unlimited = ? WHERE id = ?'
-    ).run(unlimited ? 1 : 0, req.params.id);
-
-    if (!result.changes) {
-      return res.status(404).json({ error: 'Usuário não encontrado.' });
-    }
-
-    return res.json({
-      success: true,
-      unlimited
-    });
-  }
-
   const amount = Number(req.body?.amount);
-
-  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) {
-    return res.status(400).json({ error: 'Quantidade inválida.' });
-  }
-
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 100000) return res.status(400).json({error:'Quantidade inválida.'});
   const tx = db.transaction(() => {
-    const result = db.prepare(
-      'UPDATE users SET credits=MAX(0,credits+?) WHERE id=?'
-    ).run(amount, req.params.id);
-
-    if (result.changes) {
-      db.prepare(`
-        INSERT INTO credit_ledger
-        (id,user_id,delta,reason,created_at)
-        VALUES(?,?,?,?,?)
-      `).run(
-        crypto.randomUUID(),
-        req.params.id,
-        amount,
-        'Ajuste manual do administrador',
-        new Date().toISOString()
-      );
-    }
-
+    const result = db.prepare('UPDATE users SET credits=MAX(0,credits+?) WHERE id=?').run(amount, req.params.id);
+    if (result.changes) db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), req.params.id, amount, 'Ajuste manual do administrador', new Date().toISOString());
     return result.changes;
   });
-
-  const changed = tx();
-
-  if (!changed) {
-    return res.status(404).json({ error: 'Usuário não encontrado.' });
-  }
-
-  res.json({ success: true });
+  const changed = tx(); if (!changed) return res.status(404).json({error:'Usuário não encontrado.'}); res.json({success:true});
+});
+app.patch('/owner/users/:id/credits/unlimited', authenticate, ownerOnly, (req, res) => {
+  const unlimited = req.body?.unlimited;
+  if (typeof unlimited !== 'boolean') return res.status(400).json({ error: 'Informe unlimited como true ou false.' });
+  const result = db.prepare('UPDATE users SET credits_unlimited=? WHERE id=?').run(unlimited ? 1 : 0, req.params.id);
+  if (!result.changes) return res.status(404).json({ error: 'Usuário não encontrado.' });
+  res.json({ success: true, creditsUnlimited: unlimited });
 });
 
 // VALIDAÇÃO ANTIGA DE KEYS
