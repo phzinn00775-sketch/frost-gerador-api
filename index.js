@@ -4,6 +4,7 @@ const cors = require("cors");
 const rateLimit = require("express-rate-limit");
 const Database = require("better-sqlite3");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
@@ -12,11 +13,12 @@ const app = express();
 app.set("trust proxy", 1);
 app.use(helmet());
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "25mb" }));
 app.use(rateLimit({ windowMs: 60000, limit: 120 }));
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+const BACKUP_TOKEN = process.env.BACKUP_TOKEN || ADMIN_TOKEN;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const OWNER_USERNAME = process.env.OWNER_USERNAME;
 const OWNER_PASSWORD = process.env.OWNER_PASSWORD;
@@ -29,6 +31,68 @@ if (!ADMIN_TOKEN || !SESSION_SECRET || !OWNER_USERNAME || !OWNER_PASSWORD) {
 
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
+
+const BACKUP_TABLES = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger"];
+const BACKUP_SECRET = process.env.BACKUP_ENCRYPTION_SECRET || process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
+function encryptBackup(snapshot) {
+  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(snapshot), "utf8"));
+  const key = crypto.createHash("sha256").update(String(BACKUP_SECRET)).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  return {
+    format: "equip-generation-encrypted-backup",
+    version: 1,
+    createdAt: snapshot.createdAt,
+    iv: iv.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    data: ciphertext.toString("base64")
+  };
+}
+function decryptBackup(backup) {
+  if (!backup || backup.format !== "equip-generation-encrypted-backup" || backup.version !== 1) {
+    throw new Error("Formato de backup não reconhecido.");
+  }
+  const key = crypto.createHash("sha256").update(String(BACKUP_SECRET)).digest();
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(backup.iv, "base64"));
+  decipher.setAuthTag(Buffer.from(backup.tag, "base64"));
+  const compressed = Buffer.concat([decipher.update(Buffer.from(backup.data, "base64")), decipher.final()]);
+  const snapshot = JSON.parse(zlib.gunzipSync(compressed).toString("utf8"));
+  if (snapshot.format !== "equip-generation-db-snapshot" || snapshot.version !== 1 || !snapshot.tables) {
+    throw new Error("Conteúdo do backup inválido.");
+  }
+  for (const table of BACKUP_TABLES) {
+    if (!Array.isArray(snapshot.tables[table])) throw new Error(`O backup não contém a tabela ${table}.`);
+  }
+  return snapshot;
+}
+function backupAuth(req, res, next) {
+  if (!BACKUP_TOKEN || req.get("authorization") !== `Bearer ${BACKUP_TOKEN}`) {
+    return res.status(401).json({ error: "Acesso de backup não autorizado." });
+  }
+  next();
+}
+function createDatabaseSnapshot() {
+  const tables = Object.fromEntries(BACKUP_TABLES.map(name => [name, db.prepare(`SELECT * FROM ${name}`).all()]));
+  return { format: "equip-generation-db-snapshot", version: 1, createdAt: new Date().toISOString(), tables };
+}
+function restoreDatabaseSnapshot(snapshot) {
+  const insertOrder = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger"];
+  const deleteOrder = [...insertOrder].reverse();
+  const restore = db.transaction(() => {
+    for (const table of deleteOrder) db.prepare(`DELETE FROM ${table}`).run();
+    for (const table of insertOrder) {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name);
+      for (const row of snapshot.tables[table]) {
+        const rowColumns = columns.filter(column => Object.prototype.hasOwnProperty.call(row, column));
+        if (!rowColumns.length) continue;
+        const sql = `INSERT INTO ${table} (${rowColumns.map(column => `\"${column}\"`).join(",")}) VALUES (${rowColumns.map(() => "?").join(",")})`;
+        db.prepare(sql).run(...rowColumns.map(column => row[column]));
+      }
+    }
+  });
+  restore();
+}
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS keys (
@@ -95,6 +159,38 @@ try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0')
 try { db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0'); } catch {}
 const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
 const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
+
+app.get("/backup/status", backupAuth, (req, res) => {
+  const counts = Object.fromEntries(BACKUP_TABLES.map(name => [name, Number(db.prepare(`SELECT COUNT(*) AS count FROM ${name}`).get().count)]));
+  res.json({ empty: counts.users === 0 && counts.keys === 0, counts });
+});
+
+app.get("/backup/export", backupAuth, (req, res) => {
+  try {
+    const snapshot = createDatabaseSnapshot();
+    return res.json({ backup: encryptBackup(snapshot), counts: Object.fromEntries(BACKUP_TABLES.map(name => [name, snapshot.tables[name].length])) });
+  } catch (error) {
+    console.error("Falha ao criar cópia de segurança:", error.message);
+    return res.status(500).json({ error: "Não consegui preparar o backup do gerador." });
+  }
+});
+
+app.post("/backup/restore", backupAuth, (req, res) => {
+  try {
+    const snapshot = decryptBackup(req.body?.backup);
+    const counts = Object.fromEntries(BACKUP_TABLES.map(name => [name, snapshot.tables[name].length]));
+    const currentUsers = Number(db.prepare("SELECT COUNT(*) AS count FROM users").get().count);
+    const currentKeys = Number(db.prepare("SELECT COUNT(*) AS count FROM keys").get().count);
+    if ((currentUsers || currentKeys) && req.body?.force !== true) {
+      return res.status(409).json({ error: "O banco ainda contém dados. A restauração automática só ocorre quando o banco está vazio." });
+    }
+    restoreDatabaseSnapshot(snapshot);
+    return res.json({ restored: true, createdAt: snapshot.createdAt, counts });
+  } catch (error) {
+    console.error("Falha ao restaurar cópia de segurança:", error.message);
+    return res.status(400).json({ error: `Não consegui restaurar o backup: ${String(error.message || error).slice(0, 200)}` });
+  }
+});
 
 const hashKey = key =>
   crypto.createHash("sha256").update(key).digest("hex");
