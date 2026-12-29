@@ -159,34 +159,9 @@ const DEFAULT_KEY_PRODUCTS = [
   { id: "30d", label: "30 dias", hours: null, days: 30, unlimited: false, credits: 128, enabled: true },
   { id: "forever", label: "Permanente", hours: null, days: null, unlimited: true, credits: 256, enabled: true }
 ];
-const DEFAULT_APPLICATIONS = [
-  { id: "internal", name: "Internal", enabled: true },
-  { id: "basic", name: "Basic", enabled: true }
-];
-function getApplications() {
-  try {
-    const saved = JSON.parse(setting("key_applications") || "null");
-    if (Array.isArray(saved) && saved.length) return saved;
-  } catch {}
-  return DEFAULT_APPLICATIONS;
-}
 function resetHwidCredits() {
   const creditCents = Math.max(1, Number(setting("key_price_cents") || 50));
   return Math.ceil(400 / creditCents);
-}
-function normalizeApplications(input) {
-  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 APKs.");
-  const ids = new Set();
-  const apps = input.map(item => {
-    const id = String(item?.id || "").trim().toLowerCase();
-    const name = String(item?.name || "").trim().slice(0, 40);
-    if (!/^[a-z0-9_-]{2,32}$/.test(id) || ids.has(id)) throw new Error("Cada APK precisa de um ID único (letras, números, _ ou -).");
-    ids.add(id);
-    if (!name) throw new Error("Informe o nome de cada APK.");
-    return { id, name, enabled: item?.enabled !== false };
-  });
-  if (!apps.some(app => app.enabled)) throw new Error("Deixe pelo menos um APK ativo.");
-  return apps;
 }
 function getKeyProducts() {
   try {
@@ -722,8 +697,7 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     keyPriceCents: Number(setting("key_price_cents") || 50),
     renewalCostCredits: Number(setting("renewal_cost_credits") || 4),
     resetHwidCostCredits: resetHwidCredits(),
-    keyProducts: getKeyProducts().filter(product => product.enabled),
-    applications: getApplications().filter(app => app.enabled)
+    keyProducts: getKeyProducts().filter(product => product.enabled)
   });
 });
 
@@ -755,8 +729,6 @@ app.post(
 
     const product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
     if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
-    const application = getApplications().find(app => app.id === String(req.body?.appId || "") && app.enabled);
-    if (!application) return res.status(400).json({ error: "Selecione um APK disponível para esta key." });
     const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
     const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
@@ -765,9 +737,9 @@ app.post(
         if (!debit.changes) throw new Error('NO_CREDITS');
         db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -product.credits, `Key ${product.label}`, new Date().toISOString());
       }
-      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, application.id, durationMs);
+      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, null, durationMs);
       const balance = db.prepare('SELECT credits FROM users WHERE id=?').get(user.id)?.credits || 0;
-      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application };
+      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product };
     });
     try {
       const result = operation();
@@ -874,13 +846,12 @@ app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
     pixCity: setting('pix_city') || '',
     keyPriceCents: Number(setting('key_price_cents') || 50),
     renewalCostCredits: Number(setting('renewal_cost_credits') || 4),
-    keyProducts: getKeyProducts(),
-    applications: getApplications()
+    keyProducts: getKeyProducts()
   });
 });
 
 app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
-  const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, renewalCostCredits = 4, keyProducts, applications } = req.body || {};
+  const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, renewalCostCredits = 4, keyProducts } = req.body || {};
 
   if (typeof pixKey !== "string" || pixKey.trim().length < 3) {
     return res.status(400).json({ error: "Chave Pix inválida." });
@@ -891,11 +862,8 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   if (!Number.isInteger(Number(keyPriceCents)) || Number(keyPriceCents) < 1 || Number(keyPriceCents) > 100000) return res.status(400).json({ error: 'Preço por Key inválido.' });
   if (!Number.isInteger(Number(renewalCostCredits)) || Number(renewalCostCredits) < 1 || Number(renewalCostCredits) > 100000) return res.status(400).json({ error: 'O custo da renovação deve ser de 1 a 100.000 créditos.' });
   if (pixQrImage && (!/^data:image\/(png|jpeg|webp);base64,/.test(pixQrImage) || pixQrImage.length > 1500000)) return res.status(400).json({ error: 'Imagem QR inválida ou muito grande.' });
-  let products, apps;
-  try {
-    products = keyProducts === undefined ? getKeyProducts() : normalizeKeyProducts(keyProducts);
-    apps = applications === undefined ? getApplications() : normalizeApplications(applications);
-  }
+  let products;
+  try { products = keyProducts === undefined ? getKeyProducts() : normalizeKeyProducts(keyProducts); }
   catch (error) { return res.status(400).json({ error: error.message }); }
   try {
     const save = db.transaction(() => {
@@ -906,10 +874,9 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
       saveSetting('key_price_cents', Number(keyPriceCents));
       saveSetting('renewal_cost_credits', Number(renewalCostCredits));
       saveSetting('key_products', JSON.stringify(products));
-      saveSetting('key_applications', JSON.stringify(apps));
     });
     save();
-    res.json({ success: true, keyProducts: products, applications: apps });
+    res.json({ success: true, keyProducts: products });
   } catch (error) {
     console.error('Falha ao salvar configurações Pix e de keys:', error);
     res.status(500).json({ error: 'Não consegui salvar. Confira o banco de dados da API e tente novamente.' });
@@ -1147,13 +1114,6 @@ app.post("/auth/validate", (req, res) => {
     return res.status(400).json({ valid: false, reason: "device_id_required", error: "Este aplicativo precisa enviar o identificador do dispositivo para validar a key." });
   }
 
-  const suppliedAppId = typeof req.body?.appId === "string" ? req.body.appId.trim().toLowerCase() : "";
-  const application = getApplications().find(app => app.id === suppliedAppId && app.enabled);
-  if (!application) return res.status(400).json({ valid: false, reason: "app_id_required", error: "Este aplicativo precisa enviar seu ID de APK para validar a key." });
-  if (!row.app_id) db.prepare("UPDATE keys SET app_id = ? WHERE id = ? AND app_id IS NULL").run(application.id, row.id);
-  const boundAppId = db.prepare("SELECT app_id FROM keys WHERE id = ?").get(row.id)?.app_id;
-  if (boundAppId !== application.id) return res.json({ valid: false, reason: "app_mismatch" });
-
   // A key is bound to the first device that validates it. Require a stable
   // client identifier because IP/user-agent can be shared by multiple devices.
   const deviceIdentity = `id:${suppliedDeviceId}`;
@@ -1173,8 +1133,7 @@ app.post("/auth/validate", (req, res) => {
   res.json({
     valid: true,
     expiresAt: row.expires_at,
-    deviceBound: true,
-    appId: boundAppId
+    deviceBound: true
   });
 });
 
