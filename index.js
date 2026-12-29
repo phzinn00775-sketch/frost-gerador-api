@@ -33,7 +33,7 @@ if (!ADMIN_TOKEN || !SESSION_SECRET || !OWNER_USERNAME || !OWNER_PASSWORD) {
 const db = new Database(DB_PATH);
 db.pragma("journal_mode = WAL");
 
-const BACKUP_TABLES = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger"];
+const BACKUP_TABLES = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger", "support_threads", "support_messages"];
 const BACKUP_SECRET = process.env.BACKUP_ENCRYPTION_SECRET || process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
 function encryptBackup(snapshot) {
   const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(snapshot), "utf8"));
@@ -63,7 +63,10 @@ function decryptBackup(backup) {
     throw new Error("Conteúdo do backup inválido.");
   }
   for (const table of BACKUP_TABLES) {
-    if (!Array.isArray(snapshot.tables[table])) throw new Error(`O backup não contém a tabela ${table}.`);
+    if (!Array.isArray(snapshot.tables[table])) {
+      if (table === "support_threads" || table === "support_messages") snapshot.tables[table] = [];
+      else throw new Error(`O backup não contém a tabela ${table}.`);
+    }
   }
   return snapshot;
 }
@@ -78,7 +81,7 @@ function createDatabaseSnapshot() {
   return { format: "equip-generation-db-snapshot", version: 1, createdAt: new Date().toISOString(), tables };
 }
 function restoreDatabaseSnapshot(snapshot) {
-  const insertOrder = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger"];
+  const insertOrder = ["users", "keys", "payments", "settings", "credit_orders", "credit_ledger", "support_threads", "support_messages"];
   const deleteOrder = [...insertOrder].reverse();
   const restore = db.transaction(() => {
     for (const table of deleteOrder) db.prepare(`DELETE FROM ${table}`).run();
@@ -105,6 +108,7 @@ CREATE TABLE IF NOT EXISTS keys (
   revoked INTEGER NOT NULL DEFAULT 0,
   device_hash TEXT,
   app_id TEXT,
+  application_id TEXT,
   duration_ms INTEGER
 );
 
@@ -143,11 +147,29 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, delta INTEGER NOT NULL,
   reason TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS support_threads (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS support_messages (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  sender_role TEXT NOT NULL,
+  sender_name TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(thread_id) REFERENCES support_threads(id)
+);
 `);
 
 const ENC_SECRET = process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
 try { db.exec("ALTER TABLE keys ADD COLUMN device_hash TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN app_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE keys ADD COLUMN application_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN duration_ms INTEGER"); } catch {}
 const DEFAULT_KEY_PRODUCTS = [
   { id: "1h", label: "1 hora", hours: 1, days: null, unlimited: false, credits: 2, enabled: true },
@@ -159,20 +181,33 @@ const DEFAULT_KEY_PRODUCTS = [
   { id: "30d", label: "30 dias", hours: null, days: 30, unlimited: false, credits: 128, enabled: true },
   { id: "forever", label: "Permanente", hours: null, days: null, unlimited: true, credits: 256, enabled: true }
 ];
-const DEFAULT_APPLICATIONS = ["Internal", "Basic"];
+const DEFAULT_APPLICATIONS = [{ name: "Internal", enabled: true }, { name: "Basic", enabled: true }];
 function normalizeApplicationNames(input) {
-  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 nomes de aplicativos.");
-  const names = input.map(item => String(item?.name || "").trim().slice(0, 60));
-  if (names.some(name => !name) || new Set(names.map(name => name.toLowerCase())).size !== names.length) throw new Error("Informe nomes de aplicativos únicos.");
-  return names;
+  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 aplicativos.");
+  const apps = input.map(item => ({
+    name: String(typeof item === "string" ? item : item?.name || "").trim().slice(0, 60),
+    applicationId: String(typeof item === "string" ? "" : item?.applicationId || item?.application_id || "").trim().slice(0, 160),
+    enabled: typeof item === "string" ? true : item?.enabled !== false
+  }));
+  if (apps.some(app => !app.name) || new Set(apps.map(app => app.name.toLowerCase())).size !== apps.length) throw new Error("Informe nomes visuais únicos para os aplicativos.");
+  if (apps.some(app => app.applicationId && !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(app.applicationId))) throw new Error("O application_id deve ser um package ID Android válido, por exemplo com.rdzin.fakelag.");
+  if (!apps.some(app => app.enabled)) throw new Error("Deixe pelo menos um APK disponível.");
+  return apps;
 }
-function getApplicationNames() {
+function requireConfiguredApplicationIds(apps) {
+  if (apps.some(app => app.enabled && !app.applicationId)) throw new Error("Preencha o application_id de cada APK disponível. Exemplo: com.rdzin.fakelag. O nome visual não substitui o package ID.");
+  const ids = apps.filter(app => app.applicationId).map(app => app.applicationId.toLowerCase());
+  if (new Set(ids).size !== ids.length) throw new Error("Cada APK precisa ter um application_id único.");
+  return apps;
+}
+function getApplications() {
   try {
     const saved = JSON.parse(setting("key_applications") || "null");
-    if (Array.isArray(saved) && saved.length) return saved.map(item => typeof item === "string" ? item : item.name).filter(Boolean);
+    if (Array.isArray(saved) && saved.length) return normalizeApplicationNames(saved);
   } catch {}
   return DEFAULT_APPLICATIONS;
 }
+function getApplicationNames() { return getApplications().filter(app => app.enabled).map(app => app.name); }
 function resetHwidCredits() {
   const creditCents = Math.max(1, Number(setting("key_price_cents") || 50));
   return Math.ceil(400 / creditCents);
@@ -295,7 +330,7 @@ app.post("/backup/restore", backupAuth, (req, res) => {
 const hashKey = key =>
   crypto.createHash("sha256").update(key).digest("hex");
 
-function createKey(label, expiresAt = null, userId = null, appId = null, durationMs = null) {
+function createKey(label, expiresAt = null, userId = null, appId = null, durationMs = null, applicationId = null) {
   const key =
     "PHZINNN-" + crypto.randomBytes(18).toString("hex").toUpperCase();
 
@@ -303,8 +338,8 @@ function createKey(label, expiresAt = null, userId = null, appId = null, duratio
 
   db.prepare(`
     INSERT INTO keys
-    (id, key_hash, label, created_at, expires_at, key_encrypted, app_id, duration_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    (id, key_hash, label, created_at, expires_at, key_encrypted, app_id, duration_ms, application_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     hashKey(key),
@@ -313,7 +348,8 @@ function createKey(label, expiresAt = null, userId = null, appId = null, duratio
     expiresAt,
     encryptKey(key),
     appId,
-    durationMs
+    durationMs,
+    applicationId
   );
 
   return { id, key, label, expiresAt };
@@ -712,8 +748,56 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     renewalCostCredits: Number(setting("renewal_cost_credits") || 4),
     resetHwidCostCredits: resetHwidCredits(),
     keyProducts: getKeyProducts().filter(product => product.enabled),
-    applications: getApplicationNames()
+    applications: getApplications()
   });
+});
+
+app.get("/reseller/support", authenticate, resellerOnly, (req, res) => {
+  let thread = db.prepare("SELECT * FROM support_threads WHERE user_id = ? AND status = 'open' ORDER BY updated_at DESC LIMIT 1").get(req.reseller.id);
+  if (!thread) {
+    const id = crypto.randomUUID(), now = new Date().toISOString();
+    db.prepare("INSERT INTO support_threads(id,user_id,status,created_at,updated_at) VALUES(?,?,'open',?,?)").run(id, req.reseller.id, now, now);
+    thread = db.prepare("SELECT * FROM support_threads WHERE id = ?").get(id);
+  }
+  const messages = db.prepare("SELECT id,sender_role,sender_name,message,created_at FROM support_messages WHERE thread_id = ? ORDER BY created_at").all(thread.id);
+  res.json({ thread, messages });
+});
+app.post("/reseller/support/messages", authenticate, resellerOnly, (req, res) => {
+  const message = String(req.body?.message || "").trim();
+  if (!message || message.length > 2000) return res.status(400).json({ error: "Escreva uma mensagem de até 2.000 caracteres." });
+  let thread = db.prepare("SELECT * FROM support_threads WHERE user_id = ? AND status = 'open' ORDER BY updated_at DESC LIMIT 1").get(req.reseller.id);
+  if (!thread) {
+    const id = crypto.randomUUID(), now = new Date().toISOString();
+    db.prepare("INSERT INTO support_threads(id,user_id,status,created_at,updated_at) VALUES(?,?,'open',?,?)").run(id, req.reseller.id, now, now);
+    thread = db.prepare("SELECT * FROM support_threads WHERE id = ?").get(id);
+  }
+  const id = crypto.randomUUID(), createdAt = new Date().toISOString();
+  db.prepare("INSERT INTO support_messages(id,thread_id,sender_role,sender_name,message,created_at) VALUES(?,?, 'reseller', ?, ?, ?)").run(id, thread.id, req.reseller.username, message, createdAt);
+  db.prepare("UPDATE support_threads SET updated_at = ? WHERE id = ?").run(createdAt, thread.id);
+  res.status(201).json({ id, threadId: thread.id, senderRole: "reseller", senderName: req.reseller.username, message, createdAt });
+});
+
+app.get("/owner/support", authenticate, ownerOnly, (req, res) => {
+  const threads = db.prepare(`SELECT t.id,t.user_id,t.status,t.created_at,t.updated_at,u.username,
+    (SELECT message FROM support_messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC LIMIT 1) AS last_message
+    FROM support_threads t JOIN users u ON u.id=t.user_id WHERE t.status='open' ORDER BY t.updated_at DESC`).all();
+  res.json({ threads });
+});
+app.get("/owner/support/:id/messages", authenticate, ownerOnly, (req, res) => {
+  const thread = db.prepare("SELECT t.*,u.username FROM support_threads t JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.status='open'").get(req.params.id);
+  if (!thread) return res.status(404).json({ error: "Conversa não encontrada." });
+  const messages = db.prepare("SELECT id,sender_role,sender_name,message,created_at FROM support_messages WHERE thread_id=? ORDER BY created_at").all(thread.id);
+  res.json({ thread, messages });
+});
+app.post("/owner/support/:id/messages", authenticate, ownerOnly, (req, res) => {
+  const message = String(req.body?.message || "").trim();
+  if (!message || message.length > 2000) return res.status(400).json({ error: "Escreva uma mensagem de até 2.000 caracteres." });
+  const thread = db.prepare("SELECT * FROM support_threads WHERE id=? AND status='open'").get(req.params.id);
+  if (!thread) return res.status(404).json({ error: "Conversa não encontrada." });
+  const id = crypto.randomUUID(), createdAt = new Date().toISOString();
+  db.prepare("INSERT INTO support_messages(id,thread_id,sender_role,sender_name,message,created_at) VALUES(?,?,'owner',?,?,?)").run(id, thread.id, req.user.username, message, createdAt);
+  db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(createdAt, thread.id);
+  res.status(201).json({ id, threadId: thread.id, senderRole: "owner", senderName: req.user.username, message, createdAt });
 });
 
 // REVENDEDOR - GERAR KEY
@@ -744,8 +828,9 @@ app.post(
 
     const product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
     if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
-    const appName = String(req.body?.appName || "").trim();
-    if (!appName || !getApplicationNames().some(name => name.toLowerCase() === appName.toLowerCase())) return res.status(400).json({ error: "Escolha um aplicativo cadastrado." });
+    const applicationId = String(req.body?.applicationId || "").trim();
+    const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+    if (!registeredApp) return res.status(400).json({ error: "Escolha um APK disponível pelo application_id cadastrado." });
     const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
     const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
@@ -754,9 +839,9 @@ app.post(
         if (!debit.changes) throw new Error('NO_CREDITS');
         db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -product.credits, `Key ${product.label}`, new Date().toISOString());
       }
-      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, appName, durationMs);
+      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, registeredApp.name, durationMs, registeredApp.applicationId);
       const balance = db.prepare('SELECT credits FROM users WHERE id=?').get(user.id)?.credits || 0;
-      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application: appName };
+      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application: registeredApp.name, applicationId: registeredApp.applicationId };
     });
     try {
       const result = operation();
@@ -776,7 +861,7 @@ app.get(
   resellerOnly,
   (req, res) => {
     const keys = db.prepare(`
-      SELECT id, label, created_at, expires_at, revoked, app_id
+      SELECT id, label, created_at, expires_at, revoked, app_id, application_id
       FROM keys
       WHERE label LIKE ?
       ORDER BY created_at DESC
@@ -864,7 +949,7 @@ app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
     keyPriceCents: Number(setting('key_price_cents') || 50),
     renewalCostCredits: Number(setting('renewal_cost_credits') || 4),
     keyProducts: getKeyProducts(),
-    applications: getApplicationNames()
+    applications: getApplications()
   });
 });
 
@@ -883,7 +968,7 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   let products, appNames;
   try {
     products = keyProducts === undefined ? getKeyProducts() : normalizeKeyProducts(keyProducts);
-    appNames = applications === undefined ? getApplicationNames() : normalizeApplicationNames(applications);
+    appNames = applications === undefined ? getApplications() : normalizeApplicationNames(applications);
   }
   catch (error) { return res.status(400).json({ error: error.message }); }
   try {
@@ -902,6 +987,16 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   } catch (error) {
     console.error('Falha ao salvar configurações Pix e de keys:', error);
     res.status(500).json({ error: 'Não consegui salvar. Confira o banco de dados da API e tente novamente.' });
+  }
+});
+
+app.put("/owner/applications", authenticate, ownerOnly, (req, res) => {
+  try {
+    const names = requireConfiguredApplicationIds(normalizeApplicationNames(req.body?.applications));
+    saveSetting("key_applications", JSON.stringify(names));
+    res.json({ success: true, applications: names });
+  } catch (error) {
+    res.status(400).json({ error: error.message || "Não consegui salvar os APKs." });
   }
 });
 
@@ -1074,8 +1169,40 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   }); tx(); res.json({ success: true });
 });
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
-  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
+});
+app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
+  const product = getKeyProducts().find(item => item.id === String(req.body?.productId || '') && item.enabled);
+  const applicationId = String(req.body?.applicationId || '').trim();
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+  if (!product) return res.status(400).json({ error: 'Escolha uma validade ativa.' });
+  if (!registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
+  const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
+  const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
+  const result = createKey(`owner:${req.user.username}`, expiresAt, null, registeredApp.name, durationMs, registeredApp.applicationId);
+  res.status(201).json({ ...result, application: registeredApp.name, applicationId: registeredApp.applicationId, product });
+});
+app.post('/owner/keys/renew', authenticate, ownerOnly, (req, res) => {
+  const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  const row = db.prepare('SELECT * FROM keys WHERE key_hash = ?').get(hashKey(rawKey));
+  if (!row || row.revoked) return res.status(404).json({ error: 'Key não encontrada ou revogada.' });
+  if (!row.expires_at) return res.status(400).json({ error: 'Key permanente não precisa de renovação.' });
+  const durationMs = Number(row.duration_ms) || (Date.parse(row.expires_at) - Date.parse(row.created_at));
+  if (!Number.isSafeInteger(durationMs) || durationMs < 3600000) return res.status(400).json({ error: 'Não consegui identificar a validade original desta key.' });
+  const expiresAt = new Date(Math.max(Date.now(), Date.parse(row.expires_at)) + durationMs).toISOString();
+  db.prepare('UPDATE keys SET expires_at = ?, duration_ms = ? WHERE id = ?').run(expiresAt, durationMs, row.id);
+  res.json({ success: true, expiresAt, creditsCharged: 0 });
+});
+app.post('/owner/keys/reset-hwid', authenticate, ownerOnly, (req, res) => {
+  const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  const row = db.prepare('SELECT * FROM keys WHERE key_hash = ?').get(hashKey(rawKey));
+  if (!row || row.revoked) return res.status(404).json({ error: 'Key não encontrada ou revogada.' });
+  const durationMs = Number(row.duration_ms) || (row.expires_at ? Date.parse(row.expires_at) - Date.parse(row.created_at) : null);
+  if (row.expires_at && (!Number.isFinite(durationMs) || durationMs <= 5 * 86400000)) return res.status(400).json({ error: 'Reset HWID só está disponível para keys com mais de 5 dias ou permanentes.' });
+  if (!row.device_hash) return res.status(400).json({ error: 'Esta key ainda não foi ativada em um dispositivo.' });
+  db.prepare('UPDATE keys SET device_hash = NULL WHERE id = ?').run(row.id);
+  res.json({ success: true, expiresAt: row.expires_at, creditsCharged: 0 });
 });
 app.get("/owner/backup/data", authenticate, ownerOnly, (req, res) => {
   try {
@@ -1136,12 +1263,22 @@ app.post("/auth/validate", (req, res) => {
     return res.status(400).json({ valid: false, reason: "device_id_required", error: "Este aplicativo precisa enviar o identificador do dispositivo para validar a key." });
   }
 
-  const suppliedAppName = typeof req.body?.appName === "string" ? req.body.appName.trim() : "";
-  const registeredApp = getApplicationNames().find(name => name.toLowerCase() === suppliedAppName.toLowerCase());
-  if (!registeredApp) return res.status(400).json({ valid: false, reason: "app_name_required", error: "Este aplicativo não está cadastrado no painel." });
-  if (!row.app_id) db.prepare("UPDATE keys SET app_id = ? WHERE id = ? AND app_id IS NULL").run(registeredApp, row.id);
-  const boundAppName = db.prepare("SELECT app_id FROM keys WHERE id = ?").get(row.id)?.app_id;
-  if (String(boundAppName || "").toLowerCase() !== registeredApp.toLowerCase()) return res.json({ valid: false, reason: "app_mismatch", error: "Esta key foi gerada para outro aplicativo." });
+  const suppliedApplicationId = typeof req.body?.application_id === "string"
+    ? req.body.application_id.trim()
+    : (typeof req.body?.applicationId === "string" ? req.body.applicationId.trim() : "");
+  if (!suppliedApplicationId) return res.status(400).json({ valid: false, reason: "application_id_required", error: "O aplicativo precisa enviar seu package ID Android no campo application_id." });
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === suppliedApplicationId.toLowerCase());
+  if (!registeredApp) return res.status(400).json({ valid: false, reason: "application_not_registered", error: "Este application_id não está cadastrado como APK disponível no painel." });
+  let currentKey = db.prepare("SELECT app_id, application_id FROM keys WHERE id = ?").get(row.id);
+  if (!currentKey.application_id) {
+    const legacyApp = currentKey.app_id
+      ? getApplications().find(app => app.enabled && app.name.toLowerCase() === String(currentKey.app_id).toLowerCase())
+      : registeredApp;
+    if (!legacyApp?.applicationId) return res.json({ valid: false, reason: "application_not_configured", error: "Configure o application_id do APK e gere uma nova key para este aplicativo." });
+    db.prepare("UPDATE keys SET application_id = ?, app_id = ? WHERE id = ? AND application_id IS NULL").run(legacyApp.applicationId, legacyApp.name, row.id);
+    currentKey = db.prepare("SELECT app_id, application_id FROM keys WHERE id = ?").get(row.id);
+  }
+  if (String(currentKey.application_id || "").toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.json({ valid: false, reason: "app_mismatch", error: "Esta key foi gerada para outro aplicativo." });
 
   // A key is bound to the first device that validates it. Require a stable
   // client identifier because IP/user-agent can be shared by multiple devices.
@@ -1163,7 +1300,8 @@ app.post("/auth/validate", (req, res) => {
     valid: true,
     expiresAt: row.expires_at,
     deviceBound: true,
-    application: boundAppName
+    application: registeredApp.name,
+    applicationId: registeredApp.applicationId
   });
 });
 
