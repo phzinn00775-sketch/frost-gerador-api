@@ -1237,72 +1237,108 @@ app.patch('/owner/users/:id/credits/unlimited', authenticate, ownerOnly, (req, r
   res.json({ success: true, creditsUnlimited: unlimited });
 });
 
-// VALIDAÇÃO ANTIGA DE KEYS
-
-app.post("/auth/validate", (req, res) => {
-  const { key } = req.body || {};
-
-  if (typeof key !== "string") {
-    return res.status(400).json({ valid: false });
+// Validação compartilhada por clientes APK e pela página pública antiga.
+function validateIssuedKey({ key, applicationId, deviceId, req }) {
+  if (typeof key !== "string" || !key.trim()) return { status: 400, body: { valid: false, success: false, error: "Informe a key." } };
+  const row = db.prepare("SELECT * FROM keys WHERE key_hash = ?").get(hashKey(key.trim()));
+  if (!row || row.revoked) return { status: 200, body: { valid: false, success: false, reason: "invalid_key" } };
+  if (row.expires_at && Date.now() >= Date.parse(row.expires_at)) return { status: 200, body: { valid: false, success: false, reason: "expired" } };
+  if (typeof deviceId !== "string" || deviceId.trim().length < 8 || deviceId.trim().length > 256) {
+    return { status: 400, body: { valid: false, success: false, reason: "device_id_required", error: "Envie um device_id persistente entre 8 e 256 caracteres." } };
   }
-
-  const row = db.prepare(
-    "SELECT * FROM keys WHERE key_hash = ?"
-  ).get(hashKey(key));
-
-  if (!row || row.revoked) {
-    return res.json({ valid: false });
-  }
-
-  if (row.expires_at && Date.now() >= Date.parse(row.expires_at)) {
-    return res.json({ valid: false, reason: "expired" });
-  }
-
-  const suppliedDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
-  if (suppliedDeviceId.length < 8 || suppliedDeviceId.length > 256) {
-    return res.status(400).json({ valid: false, reason: "device_id_required", error: "Este aplicativo precisa enviar o identificador do dispositivo para validar a key." });
-  }
-
-  const suppliedApplicationId = typeof req.body?.application_id === "string"
-    ? req.body.application_id.trim()
-    : (typeof req.body?.applicationId === "string" ? req.body.applicationId.trim() : "");
-  if (!suppliedApplicationId) return res.status(400).json({ valid: false, reason: "application_id_required", error: "O aplicativo precisa enviar seu package ID Android no campo application_id." });
+  const suppliedApplicationId = typeof applicationId === "string" ? applicationId.trim() : "";
+  if (!suppliedApplicationId) return { status: 400, body: { valid: false, success: false, reason: "application_id_required", error: "Envie o package ID Android no campo application_id." } };
   const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === suppliedApplicationId.toLowerCase());
-  if (!registeredApp) return res.status(400).json({ valid: false, reason: "application_not_registered", error: "Este application_id não está cadastrado como APK disponível no painel." });
+  if (!registeredApp) return { status: 400, body: { valid: false, success: false, reason: "application_not_registered", error: "Este application_id não está cadastrado como APK disponível no painel." } };
+
+  // Chaves antigas guardavam só o nome visual. Migra esse nome para o package
+  // ID cadastrado, sem comparar o nome visual como se fosse package ID.
   let currentKey = db.prepare("SELECT app_id, application_id FROM keys WHERE id = ?").get(row.id);
   if (!currentKey.application_id) {
     const legacyApp = currentKey.app_id
       ? getApplications().find(app => app.enabled && app.name.toLowerCase() === String(currentKey.app_id).toLowerCase())
       : registeredApp;
-    if (!legacyApp?.applicationId) return res.json({ valid: false, reason: "application_not_configured", error: "Configure o application_id do APK e gere uma nova key para este aplicativo." });
+    if (!legacyApp?.applicationId) return { status: 200, body: { valid: false, success: false, reason: "application_not_configured", error: "Configure o application_id do APK e gere uma nova key para este aplicativo." } };
     db.prepare("UPDATE keys SET application_id = ?, app_id = ? WHERE id = ? AND application_id IS NULL").run(legacyApp.applicationId, legacyApp.name, row.id);
     currentKey = db.prepare("SELECT app_id, application_id FROM keys WHERE id = ?").get(row.id);
   }
-  if (String(currentKey.application_id || "").toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.json({ valid: false, reason: "app_mismatch", error: "Esta key foi gerada para outro aplicativo." });
+  if (String(currentKey.application_id || "").toLowerCase() !== registeredApp.applicationId.toLowerCase()) {
+    return { status: 200, body: { valid: false, success: false, reason: "app_mismatch", error: "Esta key foi gerada para outro aplicativo." } };
+  }
 
-  // A key is bound to the first device that validates it. Require a stable
-  // client identifier because IP/user-agent can be shared by multiple devices.
-  const deviceIdentity = `id:${suppliedDeviceId}`;
-  const deviceHash = crypto.createHash("sha256").update(deviceIdentity).digest("hex");
+  const stableDeviceId = deviceId.trim();
+  const deviceHash = crypto.createHash("sha256").update(`id:${stableDeviceId}`).digest("hex");
   const legacyIdentity = `fallback:${req.ip || "unknown"}|${String(req.get("user-agent") || "unknown").slice(0, 180)}`;
   const legacyDeviceHash = crypto.createHash("sha256").update(legacyIdentity).digest("hex");
   if (!row.device_hash) db.prepare("UPDATE keys SET device_hash = ? WHERE id = ? AND device_hash IS NULL").run(deviceHash, row.id);
   let boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
-  // Migrate keys previously bound using the older IP + browser fallback when
-  // the same client returns with its new persistent deviceId.
   if (boundDeviceHash === legacyDeviceHash) {
     db.prepare("UPDATE keys SET device_hash = ? WHERE id = ? AND device_hash = ?").run(deviceHash, row.id, legacyDeviceHash);
     boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
   }
-  if (boundDeviceHash !== deviceHash) return res.json({ valid: false, reason: "device_mismatch" });
+  if (boundDeviceHash !== deviceHash) return { status: 200, body: { valid: false, success: false, reason: "device_mismatch", error: "Esta key já foi ativada em outro dispositivo." } };
+  return { status: 200, body: { valid: true, success: true, authenticated: true, expiresAt: row.expires_at, expires_at: row.expires_at, deviceBound: true, application: registeredApp.name, applicationId: registeredApp.applicationId, application_id: registeredApp.applicationId } };
+}
 
-  res.json({
-    valid: true,
-    expiresAt: row.expires_at,
-    deviceBound: true,
-    application: registeredApp.name,
-    applicationId: registeredApp.applicationId
+const apkChallenges = new Map();
+const APK_CHALLENGE_TTL_MS = 90_000;
+function readApkIdentity(body = {}) {
+  return {
+    applicationId: typeof body.application_id === "string" ? body.application_id.trim() : (typeof body.applicationId === "string" ? body.applicationId.trim() : ""),
+    deviceId: typeof body.device_id === "string" ? body.device_id.trim() : (typeof body.deviceId === "string" ? body.deviceId.trim() : "")
+  };
+}
+function pruneApkChallenges() {
+  const now = Date.now();
+  for (const [id, challenge] of apkChallenges) if (challenge.expiresAt <= now) apkChallenges.delete(id);
+  while (apkChallenges.size > 10000) apkChallenges.delete(apkChallenges.keys().next().value);
+}
+
+function apkChallengeHandler(req, res) {
+  pruneApkChallenges();
+  const { applicationId, deviceId } = readApkIdentity(req.body);
+  if (deviceId.length < 8 || deviceId.length > 256) return res.status(400).json({ success: false, error: "Envie um device_id persistente entre 8 e 256 caracteres." });
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+  if (!registeredApp) return res.status(400).json({ success: false, error: "application_id não cadastrado ou indisponível." });
+  const challengeId = crypto.randomBytes(24).toString("hex");
+  const nonce = crypto.randomBytes(32).toString("base64url");
+  const expiresAt = Date.now() + APK_CHALLENGE_TTL_MS;
+  apkChallenges.set(challengeId, { challengeId, nonce, applicationId: registeredApp.applicationId, deviceId, expiresAt });
+  return res.status(200).json({ success: true, challenge_id: challengeId, challengeId, challenge: nonce, nonce, application_id: registeredApp.applicationId, device_id: deviceId, expires_at: new Date(expiresAt).toISOString(), expires_in: Math.floor(APK_CHALLENGE_TTL_MS / 1000) });
+}
+
+function apkLoginHandler(req, res) {
+  pruneApkChallenges();
+  const { applicationId, deviceId } = readApkIdentity(req.body);
+  const rawKey = req.body?.key ?? req.body?.license_key ?? req.body?.licenseKey ?? req.body?.serial ?? req.body?.token;
+  const challengeId = req.body?.challenge_id ?? req.body?.challengeId ?? req.body?.challenge_token ?? req.body?.challengeToken;
+  let challenge = challengeId ? apkChallenges.get(String(challengeId)) : null;
+  if (!challenge && applicationId && deviceId) {
+    challenge = Array.from(apkChallenges.values()).reverse().find(item => item.applicationId.toLowerCase() === applicationId.toLowerCase() && item.deviceId === deviceId);
+  }
+  if (!challenge) return res.status(401).json({ success: false, valid: false, reason: "challenge_required", error: "Faça uma solicitação de challenge antes do login." });
+  if (challenge.expiresAt <= Date.now()) { apkChallenges.delete(challenge.challengeId); return res.status(401).json({ success: false, valid: false, reason: "challenge_expired", error: "O challenge expirou. Solicite outro." }); }
+  if (challenge.applicationId.toLowerCase() !== applicationId.toLowerCase() || challenge.deviceId !== deviceId) return res.status(401).json({ success: false, valid: false, reason: "challenge_mismatch", error: "O challenge não corresponde ao APK e dispositivo informados." });
+  apkChallenges.delete(challenge.challengeId);
+  const result = validateIssuedKey({ key: typeof rawKey === "string" ? rawKey : "", applicationId, deviceId, req });
+  return res.status(result.status).json(result.body);
+}
+
+app.post("/public/api/v1/auth/challenge", apkChallengeHandler);
+app.post("/api/v1/auth/challenge", apkChallengeHandler);
+app.post("/auth/challenge", apkChallengeHandler);
+app.post("/public/api/v1/auth/login", apkLoginHandler);
+app.post("/api/v1/auth/login", apkLoginHandler);
+
+// Compatibilidade com a página antiga de validação de keys.
+app.post("/auth/validate", (req, res) => {
+  const result = validateIssuedKey({
+    key: req.body?.key,
+    applicationId: req.body?.application_id ?? req.body?.applicationId,
+    deviceId: req.body?.device_id ?? req.body?.deviceId,
+    req
   });
+  return res.status(result.status).json(result.body);
 });
 
 // ROTAS ADMIN ANTIGAS
