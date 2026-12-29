@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const zlib = require("zlib");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const QRCode = require("qrcode");
 
 const app = express();
 
@@ -101,7 +102,9 @@ CREATE TABLE IF NOT EXISTS keys (
   label TEXT,
   created_at TEXT NOT NULL,
   expires_at TEXT,
-  revoked INTEGER NOT NULL DEFAULT 0
+  revoked INTEGER NOT NULL DEFAULT 0,
+  device_hash TEXT,
+  app_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -132,6 +135,7 @@ CREATE TABLE IF NOT EXISTS credit_orders (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, quantity INTEGER NOT NULL,
   unit_price_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+  pix_txid TEXT, pix_payload TEXT,
   FOREIGN KEY(user_id) REFERENCES users(id)
 );
 CREATE TABLE IF NOT EXISTS credit_ledger (
@@ -141,6 +145,70 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
 `);
 
 const ENC_SECRET = process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
+try { db.exec("ALTER TABLE keys ADD COLUMN device_hash TEXT"); } catch {}
+try { db.exec("ALTER TABLE keys ADD COLUMN app_id TEXT"); } catch {}
+const DEFAULT_KEY_PRODUCTS = [
+  { id: "1h", label: "1 hora", hours: 1, days: null, unlimited: false, credits: 2, enabled: true },
+  { id: "5h", label: "5 horas", hours: 5, days: null, unlimited: false, credits: 4, enabled: true },
+  { id: "10h", label: "10 horas", hours: 10, days: null, unlimited: false, credits: 8, enabled: true },
+  { id: "1d", label: "1 dia", hours: null, days: 1, unlimited: false, credits: 16, enabled: true },
+  { id: "5d", label: "5 dias", hours: null, days: 5, unlimited: false, credits: 32, enabled: true },
+  { id: "15d", label: "15 dias", hours: null, days: 15, unlimited: false, credits: 64, enabled: true },
+  { id: "30d", label: "30 dias", hours: null, days: 30, unlimited: false, credits: 128, enabled: true },
+  { id: "forever", label: "Permanente", hours: null, days: null, unlimited: true, credits: 256, enabled: true }
+];
+const DEFAULT_APPLICATIONS = [
+  { id: "internal", name: "Internal", enabled: true },
+  { id: "basic", name: "Basic", enabled: true }
+];
+function getApplications() {
+  try {
+    const saved = JSON.parse(setting("key_applications") || "null");
+    if (Array.isArray(saved) && saved.length) return saved;
+  } catch {}
+  return DEFAULT_APPLICATIONS;
+}
+function normalizeApplications(input) {
+  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 APKs.");
+  const ids = new Set();
+  const apps = input.map(item => {
+    const id = String(item?.id || "").trim().toLowerCase();
+    const name = String(item?.name || "").trim().slice(0, 40);
+    if (!/^[a-z0-9_-]{2,32}$/.test(id) || ids.has(id)) throw new Error("Cada APK precisa de um ID único (letras, números, _ ou -).");
+    ids.add(id);
+    if (!name) throw new Error("Informe o nome de cada APK.");
+    return { id, name, enabled: item?.enabled !== false };
+  });
+  if (!apps.some(app => app.enabled)) throw new Error("Deixe pelo menos um APK ativo.");
+  return apps;
+}
+function getKeyProducts() {
+  try {
+    const saved = JSON.parse(setting("key_products") || "null");
+    if (Array.isArray(saved) && saved.length) return saved;
+  } catch {}
+  return DEFAULT_KEY_PRODUCTS;
+}
+function normalizeKeyProducts(input) {
+  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 opções de key.");
+  const ids = new Set();
+  const products = input.map((item, index) => {
+    const id = String(item?.id || `key-${index + 1}`).trim();
+    const label = String(item?.label || "").trim().slice(0, 40);
+    const hours = item?.hours === null || item?.hours === "" ? null : Number(item.hours);
+    const days = item?.days === null || item?.days === "" ? null : Number(item.days);
+    const unlimited = item?.unlimited === true;
+    const credits = Number(item?.credits);
+    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(id) || ids.has(id)) throw new Error("Cada opção precisa ter um identificador único.");
+    ids.add(id);
+    if (!label) throw new Error("Informe o nome de todas as opções de key.");
+    if (unlimited ? (hours !== null || days !== null) : !((Number.isInteger(hours) && hours >= 1 && hours <= 87600 && days === null) || (Number.isInteger(days) && days >= 1 && days <= 3650 && hours === null))) throw new Error(`Validade inválida na opção ${label}.`);
+    if (!Number.isInteger(credits) || credits < 1 || credits > 100000) throw new Error(`O custo em créditos de ${label} precisa ser de 1 a 100.000.`);
+    return { id, label, hours: unlimited ? null : hours, days: unlimited ? null : days, unlimited, credits, enabled: item?.enabled !== false };
+  });
+  if (!products.some(product => product.enabled)) throw new Error("Deixe pelo menos uma opção de key ativa.");
+  return products;
+}
 function encryptKey(value) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', crypto.createHash('sha256').update(ENC_SECRET).digest(), iv);
@@ -157,8 +225,45 @@ function decryptKey(value) {
 try { db.exec('ALTER TABLE keys ADD COLUMN key_encrypted TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_txid TEXT'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_payload TEXT'); } catch {}
 const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
 const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
+
+function emvField(id, value) {
+  const text = String(value);
+  if (Buffer.byteLength(text, "utf8") > 99) throw new Error("Campo Pix longo demais.");
+  return id + String(Buffer.byteLength(text, "utf8")).padStart(2, "0") + text;
+}
+function crc16Pix(value) {
+  let crc = 0xffff;
+  for (const byte of Buffer.from(value, "utf8")) {
+    crc ^= byte << 8;
+    for (let bit = 0; bit < 8; bit++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, "0");
+}
+function cleanPixText(value, maxLength) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().replace(/[^A-Z0-9 .'-]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+function buildCreditPixPayload({ pixKey, amountCents, txid, recipientName, city }) {
+  if (!pixKey) throw new Error("Cadastre a chave Pix no painel do dono.");
+  const name = cleanPixText(recipientName, 25), merchantCity = cleanPixText(city, 15);
+  if (!name || !merchantCity) throw new Error("Preencha o nome do recebedor e a cidade na configuração Pix.");
+  const amount = (Number(amountCents) / 100).toFixed(2);
+  let payload = emvField("00", "01")
+    + emvField("26", emvField("00", "br.gov.bcb.pix") + emvField("01", pixKey))
+    + emvField("52", "0000")
+    + emvField("53", "986")
+    + emvField("54", amount)
+    + emvField("58", "BR")
+    + emvField("59", name)
+    + emvField("60", merchantCity)
+    + emvField("62", emvField("05", txid))
+    + "6304";
+  payload += crc16Pix(payload);
+  return payload;
+}
 
 app.get("/backup/status", backupAuth, (req, res) => {
   const counts = Object.fromEntries(BACKUP_TABLES.map(name => [name, Number(db.prepare(`SELECT COUNT(*) AS count FROM ${name}`).get().count)]));
@@ -195,7 +300,7 @@ app.post("/backup/restore", backupAuth, (req, res) => {
 const hashKey = key =>
   crypto.createHash("sha256").update(key).digest("hex");
 
-function createKey(label, expiresAt = null, userId = null) {
+function createKey(label, expiresAt = null, userId = null, appId = null) {
   const key =
     "PHZINNN-" + crypto.randomBytes(18).toString("hex").toUpperCase();
 
@@ -203,15 +308,16 @@ function createKey(label, expiresAt = null, userId = null) {
 
   db.prepare(`
     INSERT INTO keys
-    (id, key_hash, label, created_at, expires_at, key_encrypted)
-    VALUES (?, ?, ?, ?, ?, ?)
+    (id, key_hash, label, created_at, expires_at, key_encrypted, app_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     hashKey(key),
     label || "",
     new Date().toISOString(),
     expiresAt,
-    encryptKey(key)
+    encryptKey(key),
+    appId
   );
 
   return { id, key, label, expiresAt };
@@ -375,9 +481,9 @@ app.post("/auth/login", async (req, res) => {
         paymentId: payment.id,
         renewalDays: payment.renewal_days,
         pix: {
-          pixKey: setting('pix_key') || null,
           pixCopyPaste: setting('pix_copy_paste') || '',
-          pixQrImage: setting('pix_qr_image') || ''
+          pixRecipientName: setting('pix_recipient_name') || '',
+          pixCity: setting('pix_city') || ''
         }
       });
     }
@@ -606,7 +712,9 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     active: !!user.active,
     credits: user.credits || 0,
     creditsUnlimited: !!user.credits_unlimited,
-    keyPriceCents: Number(setting("key_price_cents") || 50)
+    keyPriceCents: Number(setting("key_price_cents") || 50),
+    keyProducts: getKeyProducts().filter(product => product.enabled),
+    applications: getApplications().filter(app => app.enabled)
   });
 });
 
@@ -636,34 +744,28 @@ app.post(
       });
     }
 
-    const { expiresInDays = null, expiresInHours = null } = req.body || {};
-
-    let expiresAt = null;
-
-    if (expiresInDays !== null && expiresInHours !== null) {
-      return res.status(400).json({ error: "Informe validade em dias ou em horas, não as duas." });
-    }
-    if (expiresInHours !== null) {
-      const hours = Number(expiresInHours);
-      if (!Number.isInteger(hours) || hours < 1 || hours > 87600) {
-        return res.status(400).json({ error: "Validade da key inválida. Use de 1 a 87600 horas." });
+    const product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
+    if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
+    const application = getApplications().find(app => app.id === String(req.body?.appId || "") && app.enabled);
+    if (!application) return res.status(400).json({ error: "Selecione um APK disponível para esta key." });
+    const expiresAt = product.unlimited ? null : new Date(Date.now() + (product.hours ? product.hours * 3600000 : product.days * 86400000)).toISOString();
+    const operation = db.transaction(() => {
+      if (!user.credits_unlimited) {
+        const debit = db.prepare('UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?').run(product.credits, user.id, product.credits);
+        if (!debit.changes) throw new Error('NO_CREDITS');
+        db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -product.credits, `Key ${product.label}`, new Date().toISOString());
       }
-      expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
-    } else if (expiresInDays !== null) {
-      const days = Number(expiresInDays);
-      if (!Number.isInteger(days) || days < 1 || days > 3650) {
-        return res.status(400).json({ error: "Validade da key inválida." });
-      }
-      expiresAt = new Date(Date.now() + days * 86400000).toISOString();
+      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, application.id);
+      const balance = db.prepare('SELECT credits FROM users WHERE id=?').get(user.id)?.credits || 0;
+      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application };
+    });
+    try {
+      const result = operation();
+      res.status(201).json(result);
+    } catch (error) {
+      if (error.message === 'NO_CREDITS') return res.status(403).json({ error: `Créditos insuficientes. Esta key consome ${product.credits} crédito(s).`, code: 'NO_CREDITS', requiredCredits: product.credits });
+      throw error;
     }
-
-    if (!user.credits_unlimited) {
-      const debit = db.prepare('UPDATE users SET credits = credits - 1 WHERE id = ? AND credits > 0').run(user.id);
-      if (!debit.changes) return res.status(403).json({ error: 'Você não tem créditos. Compre mais Keys pelo PIX.', code: 'NO_CREDITS' });
-      db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -1, 'Geração de Key', new Date().toISOString());
-    }
-    const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt);
-    res.status(201).json({ ...result, credits: user.credits_unlimited ? null : user.credits - 1, creditsUnlimited: !!user.credits_unlimited });
   }
 );
 
@@ -675,7 +777,7 @@ app.get(
   resellerOnly,
   (req, res) => {
     const keys = db.prepare(`
-      SELECT id, label, created_at, expires_at, revoked
+      SELECT id, label, created_at, expires_at, revoked, app_id
       FROM keys
       WHERE label LIKE ?
       ORDER BY created_at DESC
@@ -687,38 +789,60 @@ app.get(
 
 // PIX - DONO CONFIGURA A CHAVE
 
+app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
+  res.json({
+    pixKey: setting('pix_key') || '',
+    pixCopyPaste: setting('pix_copy_paste') || '',
+    pixRecipientName: setting('pix_recipient_name') || '',
+    pixCity: setting('pix_city') || '',
+    keyPriceCents: Number(setting('key_price_cents') || 50),
+    keyProducts: getKeyProducts(),
+    applications: getApplications()
+  });
+});
+
 app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
-  const { pixKey, pixCopyPaste = '', pixQrImage = '', keyPriceCents = 50 } = req.body || {};
+  const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, keyProducts, applications } = req.body || {};
 
   if (typeof pixKey !== "string" || pixKey.trim().length < 3) {
     return res.status(400).json({ error: "Chave Pix inválida." });
   }
 
-  db.prepare(`
-    INSERT INTO settings (name, value)
-    VALUES ('pix_key', ?)
-    ON CONFLICT(name) DO UPDATE SET value = excluded.value
-  `).run(pixKey.trim());
-
+  const recipientName = cleanPixText(pixRecipientName, 25), city = cleanPixText(pixCity, 15);
+  if (!recipientName || !city) return res.status(400).json({ error: "Preencha o nome do recebedor e a cidade para gerar o QR Pix com valor." });
   if (!Number.isInteger(Number(keyPriceCents)) || Number(keyPriceCents) < 1 || Number(keyPriceCents) > 100000) return res.status(400).json({ error: 'Preço por Key inválido.' });
   if (pixQrImage && (!/^data:image\/(png|jpeg|webp);base64,/.test(pixQrImage) || pixQrImage.length > 1500000)) return res.status(400).json({ error: 'Imagem QR inválida ou muito grande.' });
-  saveSetting('pix_copy_paste', String(pixCopyPaste).trim());
-  saveSetting('pix_qr_image', pixQrImage);
-  saveSetting('key_price_cents', Number(keyPriceCents));
-  res.json({ success: true });
+  let products, apps;
+  try {
+    products = keyProducts === undefined ? getKeyProducts() : normalizeKeyProducts(keyProducts);
+    apps = applications === undefined ? getApplications() : normalizeApplications(applications);
+  }
+  catch (error) { return res.status(400).json({ error: error.message }); }
+  try {
+    const save = db.transaction(() => {
+      saveSetting('pix_key', pixKey.trim());
+      saveSetting('pix_copy_paste', String(pixCopyPaste).trim());
+      saveSetting('pix_recipient_name', recipientName);
+      saveSetting('pix_city', city);
+      saveSetting('key_price_cents', Number(keyPriceCents));
+      saveSetting('key_products', JSON.stringify(products));
+      saveSetting('key_applications', JSON.stringify(apps));
+    });
+    save();
+    res.json({ success: true, keyProducts: products, applications: apps });
+  } catch (error) {
+    console.error('Falha ao salvar configurações Pix e de keys:', error);
+    res.status(500).json({ error: 'Não consegui salvar. Confira o banco de dados da API e tente novamente.' });
+  }
 });
 
 // PIX - VER CHAVE CADASTRADA
 
 app.get("/pix", authenticate, (req, res) => {
-  const pixSetting = db.prepare(
-    "SELECT value FROM settings WHERE name = 'pix_key'"
-  ).get();
-
   res.json({
-    pixKey: pixSetting?.value || null,
     pixCopyPaste: setting('pix_copy_paste') || '',
-    pixQrImage: setting('pix_qr_image') || '',
+    pixRecipientName: setting('pix_recipient_name') || '',
+    pixCity: setting('pix_city') || '',
     keyPriceCents: Number(setting('key_price_cents') || 50)
   });
 });
@@ -842,14 +966,27 @@ app.patch(
 );
 
 // COMPRA DE CRÉDITOS POR PIX (APROVAÇÃO MANUAL)
-app.post('/credits/orders', authenticate, resellerOnly, (req, res) => {
+app.post('/credits/orders', authenticate, resellerOnly, async (req, res) => {
   const quantity = Number(req.body?.quantity);
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) return res.status(400).json({ error: 'Quantidade inválida.' });
   const unit = Number(setting('key_price_cents') || 50);
+  const totalCents = quantity * unit;
+  const pixKey = String(setting('pix_key') || '').trim();
+  const recipientName = setting('pix_recipient_name') || '';
+  const city = setting('pix_city') || '';
   const id = crypto.randomUUID();
-  db.prepare(`INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at) VALUES(?,?,?,?,?,?)`).run(id, req.reseller.id, quantity, unit, quantity * unit, new Date().toISOString());
-  res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents: quantity * unit, status: 'pending' });
+  const txid = crypto.randomBytes(12).toString('hex').toUpperCase();
+  let pixPayload, pixQrDataUrl;
+  try {
+    pixPayload = buildCreditPixPayload({ pixKey, amountCents: totalCents, txid, recipientName, city });
+    pixQrDataUrl = await QRCode.toDataURL(pixPayload, { errorCorrectionLevel: 'M', margin: 2, width: 320 });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || 'Não consegui gerar o Pix deste pedido.' });
+  }
+  db.prepare('INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at,pix_txid,pix_payload) VALUES(?,?,?,?,?,?,?,?)').run(id, req.reseller.id, quantity, unit, totalCents, new Date().toISOString(), txid, pixPayload);
+  res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents, status: 'pending', txid, pixCopyPaste: pixPayload, pixQrDataUrl });
 });
+
 app.get('/owner/credit-orders', authenticate, ownerOnly, (req, res) => {
   const orders = db.prepare(`SELECT o.*,u.username FROM credit_orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all();
   res.json({ orders });
@@ -868,7 +1005,7 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   }); tx(); res.json({ success: true });
 });
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
-  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
 });
 app.get("/owner/backup/data", authenticate, ownerOnly, (req, res) => {
@@ -925,9 +1062,39 @@ app.post("/auth/validate", (req, res) => {
     return res.json({ valid: false, reason: "expired" });
   }
 
+  const suppliedDeviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+  if (suppliedDeviceId.length < 8 || suppliedDeviceId.length > 256) {
+    return res.status(400).json({ valid: false, reason: "device_id_required", error: "Este aplicativo precisa enviar o identificador do dispositivo para validar a key." });
+  }
+
+  const suppliedAppId = typeof req.body?.appId === "string" ? req.body.appId.trim().toLowerCase() : "";
+  const application = getApplications().find(app => app.id === suppliedAppId && app.enabled);
+  if (!application) return res.status(400).json({ valid: false, reason: "app_id_required", error: "Este aplicativo precisa enviar seu ID de APK para validar a key." });
+  if (!row.app_id) db.prepare("UPDATE keys SET app_id = ? WHERE id = ? AND app_id IS NULL").run(application.id, row.id);
+  const boundAppId = db.prepare("SELECT app_id FROM keys WHERE id = ?").get(row.id)?.app_id;
+  if (boundAppId !== application.id) return res.json({ valid: false, reason: "app_mismatch" });
+
+  // A key is bound to the first device that validates it. Require a stable
+  // client identifier because IP/user-agent can be shared by multiple devices.
+  const deviceIdentity = `id:${suppliedDeviceId}`;
+  const deviceHash = crypto.createHash("sha256").update(deviceIdentity).digest("hex");
+  const legacyIdentity = `fallback:${req.ip || "unknown"}|${String(req.get("user-agent") || "unknown").slice(0, 180)}`;
+  const legacyDeviceHash = crypto.createHash("sha256").update(legacyIdentity).digest("hex");
+  if (!row.device_hash) db.prepare("UPDATE keys SET device_hash = ? WHERE id = ? AND device_hash IS NULL").run(deviceHash, row.id);
+  let boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
+  // Migrate keys previously bound using the older IP + browser fallback when
+  // the same client returns with its new persistent deviceId.
+  if (boundDeviceHash === legacyDeviceHash) {
+    db.prepare("UPDATE keys SET device_hash = ? WHERE id = ? AND device_hash = ?").run(deviceHash, row.id, legacyDeviceHash);
+    boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
+  }
+  if (boundDeviceHash !== deviceHash) return res.json({ valid: false, reason: "device_mismatch" });
+
   res.json({
     valid: true,
-    expiresAt: row.expires_at
+    expiresAt: row.expires_at,
+    deviceBound: true,
+    appId: boundAppId
   });
 });
 
