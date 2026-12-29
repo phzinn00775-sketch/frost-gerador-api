@@ -104,7 +104,8 @@ CREATE TABLE IF NOT EXISTS keys (
   expires_at TEXT,
   revoked INTEGER NOT NULL DEFAULT 0,
   device_hash TEXT,
-  app_id TEXT
+  app_id TEXT,
+  duration_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -147,6 +148,7 @@ CREATE TABLE IF NOT EXISTS credit_ledger (
 const ENC_SECRET = process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
 try { db.exec("ALTER TABLE keys ADD COLUMN device_hash TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN app_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE keys ADD COLUMN duration_ms INTEGER"); } catch {}
 const DEFAULT_KEY_PRODUCTS = [
   { id: "1h", label: "1 hora", hours: 1, days: null, unlimited: false, credits: 2, enabled: true },
   { id: "5h", label: "5 horas", hours: 5, days: null, unlimited: false, credits: 4, enabled: true },
@@ -167,6 +169,10 @@ function getApplications() {
     if (Array.isArray(saved) && saved.length) return saved;
   } catch {}
   return DEFAULT_APPLICATIONS;
+}
+function resetHwidCredits() {
+  const creditCents = Math.max(1, Number(setting("key_price_cents") || 50));
+  return Math.ceil(400 / creditCents);
 }
 function normalizeApplications(input) {
   if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 APKs.");
@@ -300,7 +306,7 @@ app.post("/backup/restore", backupAuth, (req, res) => {
 const hashKey = key =>
   crypto.createHash("sha256").update(key).digest("hex");
 
-function createKey(label, expiresAt = null, userId = null, appId = null) {
+function createKey(label, expiresAt = null, userId = null, appId = null, durationMs = null) {
   const key =
     "PHZINNN-" + crypto.randomBytes(18).toString("hex").toUpperCase();
 
@@ -308,8 +314,8 @@ function createKey(label, expiresAt = null, userId = null, appId = null) {
 
   db.prepare(`
     INSERT INTO keys
-    (id, key_hash, label, created_at, expires_at, key_encrypted, app_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    (id, key_hash, label, created_at, expires_at, key_encrypted, app_id, duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     hashKey(key),
@@ -317,7 +323,8 @@ function createKey(label, expiresAt = null, userId = null, appId = null) {
     new Date().toISOString(),
     expiresAt,
     encryptKey(key),
-    appId
+    appId,
+    durationMs
   );
 
   return { id, key, label, expiresAt };
@@ -713,6 +720,8 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     credits: user.credits || 0,
     creditsUnlimited: !!user.credits_unlimited,
     keyPriceCents: Number(setting("key_price_cents") || 50),
+    renewalCostCredits: Number(setting("renewal_cost_credits") || 4),
+    resetHwidCostCredits: resetHwidCredits(),
     keyProducts: getKeyProducts().filter(product => product.enabled),
     applications: getApplications().filter(app => app.enabled)
   });
@@ -748,14 +757,15 @@ app.post(
     if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
     const application = getApplications().find(app => app.id === String(req.body?.appId || "") && app.enabled);
     if (!application) return res.status(400).json({ error: "Selecione um APK disponível para esta key." });
-    const expiresAt = product.unlimited ? null : new Date(Date.now() + (product.hours ? product.hours * 3600000 : product.days * 86400000)).toISOString();
+    const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
+    const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
       if (!user.credits_unlimited) {
         const debit = db.prepare('UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?').run(product.credits, user.id, product.credits);
         if (!debit.changes) throw new Error('NO_CREDITS');
         db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -product.credits, `Key ${product.label}`, new Date().toISOString());
       }
-      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, application.id);
+      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, application.id, durationMs);
       const balance = db.prepare('SELECT credits FROM users WHERE id=?').get(user.id)?.credits || 0;
       return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application };
     });
@@ -787,6 +797,73 @@ app.get(
   }
 );
 
+app.post("/reseller/keys/renew", authenticate, resellerOnly, checkAccess, (req, res) => {
+  const rawKey = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  if (!rawKey) return res.status(400).json({ error: "Cole a key que deseja renovar." });
+  const row = db.prepare("SELECT * FROM keys WHERE key_hash = ?").get(hashKey(rawKey));
+  if (!row || row.revoked || !String(row.label || "").startsWith(`reseller:${req.reseller.id}:`)) {
+    return res.status(404).json({ error: "Key não encontrada na sua conta." });
+  }
+  if (!row.expires_at) return res.status(400).json({ error: "Key permanente não precisa de renovação. Para trocar de aparelho, use Reset HWID." });
+  let durationMs = Number(row.duration_ms) || (Date.parse(row.expires_at) - Date.parse(row.created_at));
+  if (!Number.isSafeInteger(durationMs) || durationMs < 3600000 || durationMs > 315360000000) {
+    return res.status(400).json({ error: "Não consegui identificar a validade original desta key." });
+  }
+  const renewalCost = 4;
+  try {
+    const result = db.transaction(() => {
+      const current = db.prepare("SELECT expires_at, revoked FROM keys WHERE id = ?").get(row.id);
+      if (!current || current.revoked) throw new Error("KEY_UNAVAILABLE");
+      if (!req.reseller.credits_unlimited) {
+        const debit = db.prepare("UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?").run(renewalCost, req.reseller.id, renewalCost);
+        if (!debit.changes) throw new Error("NO_CREDITS");
+        db.prepare("INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)").run(crypto.randomUUID(), req.reseller.id, -renewalCost, "Renovação de key", new Date().toISOString());
+      }
+      const base = Math.max(Date.now(), Date.parse(current.expires_at));
+      const expiresAt = new Date(base + durationMs).toISOString();
+      db.prepare("UPDATE keys SET expires_at = ?, duration_ms = ? WHERE id = ?").run(expiresAt, durationMs, row.id);
+      const credits = db.prepare("SELECT credits FROM users WHERE id = ?").get(req.reseller.id)?.credits || 0;
+      return { expiresAt, credits: req.reseller.credits_unlimited ? null : credits, creditsUnlimited: !!req.reseller.credits_unlimited };
+    })();
+    res.json({ success: true, renewalCostCredits: req.reseller.credits_unlimited ? 0 : renewalCost, ...result });
+  } catch (error) {
+    if (error.message === "NO_CREDITS") return res.status(403).json({ error: `A renovação custa ${renewalCost} créditos.`, code: "NO_CREDITS" });
+    if (error.message === "KEY_UNAVAILABLE") return res.status(404).json({ error: "Key revogada ou indisponível." });
+    throw error;
+  }
+});
+
+app.post("/reseller/keys/reset-hwid", authenticate, resellerOnly, checkAccess, (req, res) => {
+  const rawKey = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  if (!rawKey) return res.status(400).json({ error: "Cole a key cujo dispositivo deseja trocar." });
+  const row = db.prepare("SELECT * FROM keys WHERE key_hash = ?").get(hashKey(rawKey));
+  if (!row || row.revoked || !String(row.label || "").startsWith(`reseller:${req.reseller.id}:`)) {
+    return res.status(404).json({ error: "Key não encontrada na sua conta." });
+  }
+  const recordedDuration = Number(row.duration_ms) || (row.expires_at ? Date.parse(row.expires_at) - Date.parse(row.created_at) : null);
+  if (row.expires_at && (!Number.isFinite(recordedDuration) || recordedDuration <= 5 * 86400000)) {
+    return res.status(400).json({ error: "Reset HWID só está disponível para keys com mais de 5 dias ou permanentes." });
+  }
+  if (!row.device_hash) return res.status(400).json({ error: "Esta key ainda não foi ativada em um dispositivo." });
+  const resetCost = resetHwidCredits();
+  try {
+    const result = db.transaction(() => {
+      if (!req.reseller.credits_unlimited) {
+        const debit = db.prepare("UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?").run(resetCost, req.reseller.id, resetCost);
+        if (!debit.changes) throw new Error("NO_CREDITS");
+        db.prepare("INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)").run(crypto.randomUUID(), req.reseller.id, -resetCost, "Reset HWID de key", new Date().toISOString());
+      }
+      db.prepare("UPDATE keys SET device_hash = NULL WHERE id = ?").run(row.id);
+      const credits = db.prepare("SELECT credits FROM users WHERE id = ?").get(req.reseller.id)?.credits || 0;
+      return { credits: req.reseller.credits_unlimited ? null : credits, creditsUnlimited: !!req.reseller.credits_unlimited };
+    })();
+    res.json({ success: true, resetHwidCostCredits: req.reseller.credits_unlimited ? 0 : resetCost, expiresAt: row.expires_at, ...result });
+  } catch (error) {
+    if (error.message === "NO_CREDITS") return res.status(403).json({ error: `O Reset HWID custa ${resetCost} créditos (equivalente a R$ 4,00).`, code: "NO_CREDITS" });
+    throw error;
+  }
+});
+
 // PIX - DONO CONFIGURA A CHAVE
 
 app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
@@ -796,13 +873,14 @@ app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
     pixRecipientName: setting('pix_recipient_name') || '',
     pixCity: setting('pix_city') || '',
     keyPriceCents: Number(setting('key_price_cents') || 50),
+    renewalCostCredits: Number(setting('renewal_cost_credits') || 4),
     keyProducts: getKeyProducts(),
     applications: getApplications()
   });
 });
 
 app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
-  const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, keyProducts, applications } = req.body || {};
+  const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, renewalCostCredits = 4, keyProducts, applications } = req.body || {};
 
   if (typeof pixKey !== "string" || pixKey.trim().length < 3) {
     return res.status(400).json({ error: "Chave Pix inválida." });
@@ -811,6 +889,7 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   const recipientName = cleanPixText(pixRecipientName, 25), city = cleanPixText(pixCity, 15);
   if (!recipientName || !city) return res.status(400).json({ error: "Preencha o nome do recebedor e a cidade para gerar o QR Pix com valor." });
   if (!Number.isInteger(Number(keyPriceCents)) || Number(keyPriceCents) < 1 || Number(keyPriceCents) > 100000) return res.status(400).json({ error: 'Preço por Key inválido.' });
+  if (!Number.isInteger(Number(renewalCostCredits)) || Number(renewalCostCredits) < 1 || Number(renewalCostCredits) > 100000) return res.status(400).json({ error: 'O custo da renovação deve ser de 1 a 100.000 créditos.' });
   if (pixQrImage && (!/^data:image\/(png|jpeg|webp);base64,/.test(pixQrImage) || pixQrImage.length > 1500000)) return res.status(400).json({ error: 'Imagem QR inválida ou muito grande.' });
   let products, apps;
   try {
@@ -825,6 +904,7 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
       saveSetting('pix_recipient_name', recipientName);
       saveSetting('pix_city', city);
       saveSetting('key_price_cents', Number(keyPriceCents));
+      saveSetting('renewal_cost_credits', Number(renewalCostCredits));
       saveSetting('key_products', JSON.stringify(products));
       saveSetting('key_applications', JSON.stringify(apps));
     });
