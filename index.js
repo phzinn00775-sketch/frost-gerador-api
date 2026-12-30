@@ -1111,6 +1111,16 @@ app.put("/backup/key-catalog", backupAuth, (req, res) => {
     return res.status(400).json({ error: error.message || "Não consegui salvar o catálogo de keys." });
   }
 });
+app.post("/backup/keys/generate", backupAuth, (req, res) => {
+  const durationHours = Number(req.body?.durationHours);
+  const requesterId = String(req.body?.requesterId || "").replace(/[^0-9]/g, "").slice(0, 32);
+  if (!Number.isInteger(durationHours) || durationHours < 1 || durationHours > 87600) {
+    return res.status(400).json({ error: "Informe uma validade entre 1 e 87600 horas." });
+  }
+  const durationMs = durationHours * 3600000;
+  const result = createKey(`free-claim:${requesterId || "discord"}`, null, null, "Todos os painéis", durationMs, "*");
+  return res.status(201).json({ ...result, application: "Todos os painéis", applicationId: "*", universal: true, durationHours, generatedAt: new Date().toISOString() });
+});
 
 // PIX - VER CHAVE CADASTRADA
 
