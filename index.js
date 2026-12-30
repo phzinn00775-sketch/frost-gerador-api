@@ -771,6 +771,7 @@ app.get("/reseller/support", authenticate, resellerOnly, (req, res) => {
     db.prepare("INSERT INTO support_threads(id,user_id,status,created_at,updated_at) VALUES(?,?,'open',?,?)").run(id, req.reseller.id, now, now);
     thread = db.prepare("SELECT * FROM support_threads WHERE id = ?").get(id);
   }
+  thread = db.prepare("SELECT t.*,u.username FROM support_threads t JOIN users u ON u.id=t.user_id WHERE t.id=? AND t.user_id=?").get(thread.id, req.reseller.id);
   const messages = db.prepare("SELECT id,sender_role,sender_name,message,created_at FROM support_messages WHERE thread_id = ? ORDER BY created_at").all(thread.id);
   res.json({ thread, messages });
 });
@@ -787,6 +788,23 @@ app.post("/reseller/support/messages", authenticate, resellerOnly, (req, res) =>
   db.prepare("INSERT INTO support_messages(id,thread_id,sender_role,sender_name,message,created_at) VALUES(?,?, 'reseller', ?, ?, ?)").run(id, thread.id, req.reseller.username, message, createdAt);
   db.prepare("UPDATE support_threads SET updated_at = ? WHERE id = ?").run(createdAt, thread.id);
   res.status(201).json({ id, threadId: thread.id, senderRole: "reseller", senderName: req.reseller.username, message, createdAt });
+});
+app.patch("/reseller/support/messages/:id", authenticate, resellerOnly, (req, res) => {
+  const message = String(req.body?.message || "").trim();
+  if (!message || message.length > 2000) return res.status(400).json({ error: "Escreva uma mensagem de até 2.000 caracteres." });
+  const row = db.prepare("SELECT m.id,m.thread_id FROM support_messages m JOIN support_threads t ON t.id=m.thread_id WHERE m.id=? AND t.user_id=? AND t.status='open' AND m.sender_role='reseller'").get(req.params.id, req.reseller.id);
+  if (!row) return res.status(404).json({ error: "Mensagem sua não encontrada nesta conversa." });
+  const updatedAt = new Date().toISOString();
+  db.prepare("UPDATE support_messages SET message=? WHERE id=?").run(message, row.id);
+  db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(updatedAt, row.thread_id);
+  res.json({ success: true, id: row.id, message, updatedAt });
+});
+app.delete("/reseller/support/messages/:id", authenticate, resellerOnly, (req, res) => {
+  const row = db.prepare("SELECT m.id,m.thread_id FROM support_messages m JOIN support_threads t ON t.id=m.thread_id WHERE m.id=? AND t.user_id=? AND t.status='open' AND m.sender_role='reseller'").get(req.params.id, req.reseller.id);
+  if (!row) return res.status(404).json({ error: "Mensagem sua não encontrada nesta conversa." });
+  db.prepare("DELETE FROM support_messages WHERE id=?").run(row.id);
+  db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(new Date().toISOString(), row.thread_id);
+  res.json({ success: true });
 });
 
 app.get("/owner/support", authenticate, ownerOnly, (req, res) => {
@@ -810,6 +828,23 @@ app.post("/owner/support/:id/messages", authenticate, ownerOnly, (req, res) => {
   db.prepare("INSERT INTO support_messages(id,thread_id,sender_role,sender_name,message,created_at) VALUES(?,?,'owner',?,?,?)").run(id, thread.id, req.user.username, message, createdAt);
   db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(createdAt, thread.id);
   res.status(201).json({ id, threadId: thread.id, senderRole: "owner", senderName: req.user.username, message, createdAt });
+});
+app.patch("/owner/support/:id/messages/:messageId", authenticate, ownerOnly, (req, res) => {
+  const message = String(req.body?.message || "").trim();
+  if (!message || message.length > 2000) return res.status(400).json({ error: "Escreva uma mensagem de até 2.000 caracteres." });
+  const row = db.prepare("SELECT m.id,m.thread_id FROM support_messages m JOIN support_threads t ON t.id=m.thread_id WHERE m.id=? AND m.thread_id=? AND t.status='open'").get(req.params.messageId, req.params.id);
+  if (!row) return res.status(404).json({ error: "Mensagem não encontrada nesta conversa." });
+  const updatedAt = new Date().toISOString();
+  db.prepare("UPDATE support_messages SET message=? WHERE id=?").run(message, row.id);
+  db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(updatedAt, row.thread_id);
+  res.json({ success: true, id: row.id, message, updatedAt });
+});
+app.delete("/owner/support/:id/messages/:messageId", authenticate, ownerOnly, (req, res) => {
+  const row = db.prepare("SELECT m.id,m.thread_id FROM support_messages m JOIN support_threads t ON t.id=m.thread_id WHERE m.id=? AND m.thread_id=? AND t.status='open'").get(req.params.messageId, req.params.id);
+  if (!row) return res.status(404).json({ error: "Mensagem não encontrada nesta conversa." });
+  db.prepare("DELETE FROM support_messages WHERE id=?").run(row.id);
+  db.prepare("UPDATE support_threads SET updated_at=? WHERE id=?").run(new Date().toISOString(), row.thread_id);
+  res.json({ success: true });
 });
 
 // REVENDEDOR - GERAR KEY
