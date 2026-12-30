@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS keys (
   expires_at TEXT,
   revoked INTEGER NOT NULL DEFAULT 0,
   device_hash TEXT,
+  device_name TEXT,
   app_id TEXT,
   application_id TEXT,
   duration_ms INTEGER
@@ -170,6 +171,7 @@ const ENC_SECRET = process.env.KEY_ENCRYPTION_SECRET || SESSION_SECRET;
 try { db.exec("ALTER TABLE keys ADD COLUMN device_hash TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN app_id TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN application_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE keys ADD COLUMN device_name TEXT"); } catch {}
 try { db.exec("ALTER TABLE keys ADD COLUMN duration_ms INTEGER"); } catch {}
 const DEFAULT_KEY_PRODUCTS = [
   { id: "1h", label: "1 hora", hours: 1, days: null, unlimited: false, credits: 2, enabled: true },
@@ -1242,7 +1244,7 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   }); tx(); res.json({ success: true });
 });
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
-  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id,device_hash FROM keys ORDER BY created_at DESC').all().map(k => ({...k, deviceUsed: Boolean(k.device_hash), device_hash: undefined, key: decryptKey(k.key_encrypted)}));
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id,device_hash,device_name FROM keys ORDER BY created_at DESC').all().map(k => ({...k, deviceUsed: Boolean(k.device_hash), deviceName: k.device_name || "", device_hash: undefined, device_name: undefined, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
 });
 app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
@@ -1324,7 +1326,7 @@ app.patch('/owner/users/:id/credits/unlimited', authenticate, ownerOnly, (req, r
 });
 
 // Validação compartilhada por clientes APK e pela página pública antiga.
-function validateIssuedKey({ key, applicationId, deviceId, req }) {
+function validateIssuedKey({ key, applicationId, deviceId, deviceName = "", req }) {
   if (typeof key !== "string" || !key.trim()) return { status: 400, body: { valid: false, success: false, error: "Informe a key." } };
   const row = db.prepare("SELECT * FROM keys WHERE key_hash = ?").get(hashKey(key.trim()));
   if (!row || row.revoked) return { status: 200, body: { valid: false, success: false, reason: "invalid_key" } };
@@ -1363,7 +1365,10 @@ function validateIssuedKey({ key, applicationId, deviceId, req }) {
     boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
   }
   if (boundDeviceHash !== deviceHash) return { status: 200, body: { valid: false, success: false, reason: "device_mismatch", error: "Esta key já foi ativada em outro dispositivo." } };
-  return { status: 200, body: { valid: true, success: true, authenticated: true, expiresAt: row.expires_at, expires_at: row.expires_at, deviceBound: true, application: registeredApp.name, applicationId: registeredApp.applicationId, application_id: registeredApp.applicationId } };
+  const cleanDeviceName = String(deviceName || "").replace(/[\r\n\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  if (cleanDeviceName) db.prepare("UPDATE keys SET device_name=? WHERE id=? AND device_hash=?").run(cleanDeviceName, row.id, deviceHash);
+  const savedDeviceName = db.prepare("SELECT device_name FROM keys WHERE id=?").get(row.id)?.device_name || "";
+  return { status: 200, body: { valid: true, success: true, authenticated: true, expiresAt: row.expires_at, expires_at: row.expires_at, deviceBound: true, deviceName: savedDeviceName, application: registeredApp.name, applicationId: registeredApp.applicationId, application_id: registeredApp.applicationId } };
 }
 
 const apkChallenges = new Map();
@@ -1371,7 +1376,8 @@ const APK_CHALLENGE_TTL_MS = 90_000;
 function readApkIdentity(body = {}) {
   return {
     applicationId: typeof body.application_id === "string" ? body.application_id.trim() : (typeof body.applicationId === "string" ? body.applicationId.trim() : ""),
-    deviceId: typeof body.device_id === "string" ? body.device_id.trim() : (typeof body.deviceId === "string" ? body.deviceId.trim() : "")
+    deviceId: typeof body.device_id === "string" ? body.device_id.trim() : (typeof body.deviceId === "string" ? body.deviceId.trim() : ""),
+    deviceName: typeof body.device_name === "string" ? body.device_name : (typeof body.deviceName === "string" ? body.deviceName : "")
   };
 }
 function pruneApkChallenges() {
@@ -1389,13 +1395,14 @@ function apkChallengeHandler(req, res) {
   const challengeId = crypto.randomBytes(24).toString("hex");
   const nonce = crypto.randomBytes(32).toString("base64url");
   const expiresAt = Date.now() + APK_CHALLENGE_TTL_MS;
-  apkChallenges.set(challengeId, { challengeId, nonce, applicationId: registeredApp.applicationId, deviceId, expiresAt });
+  const { deviceName } = readApkIdentity(req.body);
+  apkChallenges.set(challengeId, { challengeId, nonce, applicationId: registeredApp.applicationId, deviceId, deviceName, expiresAt });
   return res.status(200).json({ success: true, challenge_id: challengeId, challengeId, challenge: nonce, nonce, application_id: registeredApp.applicationId, device_id: deviceId, expires_at: new Date(expiresAt).toISOString(), expires_in: Math.floor(APK_CHALLENGE_TTL_MS / 1000) });
 }
 
 function apkLoginHandler(req, res) {
   pruneApkChallenges();
-  const { applicationId, deviceId } = readApkIdentity(req.body);
+  const { applicationId, deviceId, deviceName: requestDeviceName } = readApkIdentity(req.body);
   const rawKey = req.body?.key ?? req.body?.license_key ?? req.body?.licenseKey ?? req.body?.serial ?? req.body?.token;
   const challengeId = req.body?.challenge_id ?? req.body?.challengeId ?? req.body?.challenge_token ?? req.body?.challengeToken;
   let challenge = challengeId ? apkChallenges.get(String(challengeId)) : null;
@@ -1406,7 +1413,7 @@ function apkLoginHandler(req, res) {
   if (challenge.expiresAt <= Date.now()) { apkChallenges.delete(challenge.challengeId); return res.status(401).json({ success: false, valid: false, reason: "challenge_expired", error: "O challenge expirou. Solicite outro." }); }
   if (challenge.applicationId.toLowerCase() !== applicationId.toLowerCase() || challenge.deviceId !== deviceId) return res.status(401).json({ success: false, valid: false, reason: "challenge_mismatch", error: "O challenge não corresponde ao APK e dispositivo informados." });
   apkChallenges.delete(challenge.challengeId);
-  const result = validateIssuedKey({ key: typeof rawKey === "string" ? rawKey : "", applicationId, deviceId, req });
+  const result = validateIssuedKey({ key: typeof rawKey === "string" ? rawKey : "", applicationId, deviceId, deviceName: requestDeviceName || challenge.deviceName, req });
   return res.status(result.status).json(result.body);
 }
 
@@ -1422,6 +1429,7 @@ app.post("/auth/validate", (req, res) => {
     key: req.body?.key,
     applicationId: req.body?.application_id ?? req.body?.applicationId,
     deviceId: req.body?.device_id ?? req.body?.deviceId,
+    deviceName: req.body?.device_name ?? req.body?.deviceName,
     req
   });
   return res.status(result.status).json(result.body);
@@ -1474,6 +1482,19 @@ app.delete("/admin/keys/:id", admin, (req, res) => {
 
   res.json({ revoked: result.changes > 0 });
 });
+
+function removeKeysExpiredFor24Hours() {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  return db.prepare("DELETE FROM keys WHERE expires_at IS NOT NULL AND expires_at <= ?").run(cutoff).changes;
+}
+try { removeKeysExpiredFor24Hours(); } catch (error) { console.error("Falha ao limpar keys expiradas há mais de 24 horas:", error.message); }
+const expiredKeyCleanupTimer = setInterval(() => {
+  try {
+    const removed = removeKeysExpiredFor24Hours();
+    if (removed) console.log(`Limpeza automática removeu ${removed} key(s) expiradas há mais de 24 horas.`);
+  } catch (error) { console.error("Falha na limpeza automática de keys expiradas:", error.message); }
+}, 15 * 60 * 1000);
+expiredKeyCleanupTimer.unref?.();
 
 // INICIAR SERVIDOR
 
