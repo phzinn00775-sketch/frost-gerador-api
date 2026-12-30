@@ -181,7 +181,7 @@ const DEFAULT_KEY_PRODUCTS = [
   { id: "30d", label: "30 dias", hours: null, days: 30, unlimited: false, credits: 128, enabled: true },
   { id: "forever", label: "Permanente", hours: null, days: null, unlimited: true, credits: 256, enabled: true }
 ];
-const DEFAULT_APPLICATIONS = [{ name: "Internal", enabled: true }, { name: "Basic", enabled: true }];
+const DEFAULT_APPLICATIONS = [{ name: "Internal", applicationId: "", enabled: true }, { name: "Basic", applicationId: "", enabled: true }];
 function normalizeApplicationNames(input) {
   if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 aplicativos.");
   const apps = input.map(item => ({
@@ -205,7 +205,7 @@ function getApplications() {
     const saved = JSON.parse(setting("key_applications") || "null");
     if (Array.isArray(saved) && saved.length) return normalizeApplicationNames(saved);
   } catch {}
-  return DEFAULT_APPLICATIONS;
+  return normalizeApplicationNames(DEFAULT_APPLICATIONS);
 }
 function getApplicationNames() { return getApplications().filter(app => app.enabled).map(app => app.name); }
 function resetHwidCredits() {
@@ -220,7 +220,7 @@ function getKeyProducts() {
   return DEFAULT_KEY_PRODUCTS;
 }
 function normalizeKeyProducts(input) {
-  if (!Array.isArray(input) || input.length < 1 || input.length > 30) throw new Error("Cadastre de 1 a 30 opções de key.");
+  if (!Array.isArray(input) || input.length < 1 || input.length > 300) throw new Error("Cadastre de 1 a 300 opções de key.");
   const ids = new Set();
   const products = input.map((item, index) => {
     const id = String(item?.id || `key-${index + 1}`).trim();
@@ -234,7 +234,9 @@ function normalizeKeyProducts(input) {
     if (!label) throw new Error("Informe o nome de todas as opções de key.");
     if (unlimited ? (hours !== null || days !== null) : !((Number.isInteger(hours) && hours >= 1 && hours <= 87600 && days === null) || (Number.isInteger(days) && days >= 1 && days <= 3650 && hours === null))) throw new Error(`Validade inválida na opção ${label}.`);
     if (!Number.isInteger(credits) || credits < 1 || credits > 100000) throw new Error(`O custo em créditos de ${label} precisa ser de 1 a 100.000.`);
-    return { id, label, hours: unlimited ? null : hours, days: unlimited ? null : days, unlimited, credits, enabled: item?.enabled !== false };
+    const applicationId = String(item?.applicationId || item?.application_id || "").trim().slice(0, 160);
+    if (applicationId && !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/.test(applicationId)) throw new Error(`application_id inválido na opção ${label}.`);
+    return { id, label, hours: unlimited ? null : hours, days: unlimited ? null : days, unlimited, credits, enabled: item?.enabled !== false, ...(applicationId ? { applicationId } : {}) };
   });
   if (!products.some(product => product.enabled)) throw new Error("Deixe pelo menos uma opção de key ativa.");
   return products;
@@ -829,8 +831,9 @@ app.post(
     const product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
     if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
     const applicationId = String(req.body?.applicationId || "").trim();
-    const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+    const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
     if (!registeredApp) return res.status(400).json({ error: "Escolha um APK disponível pelo application_id cadastrado." });
+    if (product.applicationId && product.applicationId.toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.status(400).json({ error: "Essa opção de key foi configurada para outro APK." });
     const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
     const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
@@ -997,6 +1000,30 @@ app.put("/owner/applications", authenticate, ownerOnly, (req, res) => {
     res.json({ success: true, applications: names });
   } catch (error) {
     res.status(400).json({ error: error.message || "Não consegui salvar os APKs." });
+  }
+});
+
+// Configuração do catálogo pelo bot Discord. Usa o mesmo segredo privado do backup;
+// o bot só publica este endpoint depois de validar que o usuário Discord é o dono.
+app.get("/backup/key-catalog", backupAuth, (req, res) => {
+  res.json({ applications: getApplications(), keyProducts: getKeyProducts() });
+});
+app.put("/backup/key-catalog", backupAuth, (req, res) => {
+  try {
+    const applications = requireConfiguredApplicationIds(normalizeApplicationNames(req.body?.applications));
+    const keyProducts = normalizeKeyProducts(req.body?.keyProducts);
+    const enabledIds = new Set(applications.filter(app => app.enabled).map(app => app.applicationId.toLowerCase()));
+    if (keyProducts.some(product => product.enabled && product.applicationId && !enabledIds.has(product.applicationId.toLowerCase()))) {
+      return res.status(400).json({ error: "Há uma opção de key vinculada a um APK que não está ativo no catálogo." });
+    }
+    const save = db.transaction(() => {
+      saveSetting("key_applications", JSON.stringify(applications));
+      saveSetting("key_products", JSON.stringify(keyProducts));
+    });
+    save();
+    return res.json({ success: true, applications, keyProducts });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || "Não consegui salvar o catálogo de keys." });
   }
 });
 
@@ -1175,7 +1202,7 @@ app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
 app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
   const product = getKeyProducts().find(item => item.id === String(req.body?.productId || '') && item.enabled);
   const applicationId = String(req.body?.applicationId || '').trim();
-  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
   if (!product) return res.status(400).json({ error: 'Escolha uma validade ativa.' });
   if (!registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
   const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
@@ -1248,7 +1275,7 @@ function validateIssuedKey({ key, applicationId, deviceId, req }) {
   }
   const suppliedApplicationId = typeof applicationId === "string" ? applicationId.trim() : "";
   if (!suppliedApplicationId) return { status: 400, body: { valid: false, success: false, reason: "application_id_required", error: "Envie o package ID Android no campo application_id." } };
-  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === suppliedApplicationId.toLowerCase());
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === suppliedApplicationId.toLowerCase());
   if (!registeredApp) return { status: 400, body: { valid: false, success: false, reason: "application_not_registered", error: "Este application_id não está cadastrado como APK disponível no painel." } };
 
   // Chaves antigas guardavam só o nome visual. Migra esse nome para o package
@@ -1298,7 +1325,7 @@ function apkChallengeHandler(req, res) {
   pruneApkChallenges();
   const { applicationId, deviceId } = readApkIdentity(req.body);
   if (deviceId.length < 8 || deviceId.length > 256) return res.status(400).json({ success: false, error: "Envie um device_id persistente entre 8 e 256 caracteres." });
-  const registeredApp = getApplications().find(app => app.enabled && app.applicationId.toLowerCase() === applicationId.toLowerCase());
+  const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
   if (!registeredApp) return res.status(400).json({ success: false, error: "application_id não cadastrado ou indisponível." });
   const challengeId = crypto.randomBytes(24).toString("hex");
   const nonce = crypto.randomBytes(32).toString("base64url");
