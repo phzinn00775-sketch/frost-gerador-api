@@ -836,25 +836,31 @@ app.post(
       });
     }
 
-    const isCustomDuration = req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== "";
+    const hasNewCustomDuration = req.body?.customDurationValue !== undefined && req.body?.customDurationValue !== null && req.body?.customDurationValue !== "";
+    const isCustomDuration = hasNewCustomDuration || (req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== "");
     if (isCustomDuration && !user.custom_key_access) return res.status(403).json({ error: "Sua conta não tem permissão para gerar keys com duração personalizada." });
     let product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
     if (!product && !isCustomDuration) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
     const applicationId = String(req.body?.applicationId || "").trim();
     const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
     if (!registeredApp) return res.status(400).json({ error: "Escolha um APK disponível pelo application_id cadastrado." });
-    let universalCustomKey = false;
+    let universalCustomKey = false, customDurationMs = null, customDurationLabel = "";
     if (isCustomDuration) {
-      const customHours = Number(req.body.customDurationHours);
-      if (!Number.isInteger(customHours) || customHours < 1 || customHours > 87600) return res.status(400).json({ error: "A duração personalizada deve ser de 1 a 87600 horas." });
+      const unit = hasNewCustomDuration ? String(req.body.customDurationUnit || "") : "hours";
+      const value = Number(hasNewCustomDuration ? req.body.customDurationValue : req.body.customDurationHours);
+      const multipliers = { minutes: 60000, hours: 3600000, days: 86400000 }, labels = { minutes: "minuto(s)", hours: "hora(s)", days: "dia(s)" };
+      if (!Number.isInteger(value) || value < 1 || !multipliers[unit] || value * multipliers[unit] > 3650 * 86400000) return res.status(400).json({ error: "Informe uma duração inteira válida entre 1 minuto e 3650 dias." });
+      customDurationMs = value * multipliers[unit];
+      customDurationLabel = `${value} ${labels[unit]}`;
+      const customHours = customDurationMs / 3600000;
       const eligible = getKeyProducts().filter(item => item.enabled && (!item.applicationId || item.applicationId.toLowerCase() === registeredApp.applicationId.toLowerCase())).map(item => ({ item, hours: item.unlimited ? null : (item.hours ? Number(item.hours) : Number(item.days) * 24) })).filter(row => row.hours && row.hours >= customHours).sort((a, b) => a.hours - b.hours);
       const priceTier = eligible[0];
       if (!priceTier) return res.status(400).json({ error: "A duração personalizada ultrapassa a maior validade ativa configurada para este APK." });
-      product = { ...priceTier.item, label: `Personalizada • ${customHours} hora(s)`, hours: customHours, days: null, applicationId: "*", customDuration: true, priceTier: priceTier.item.label };
+      product = { ...priceTier.item, label: `Personalizada • ${customDurationLabel}`, hours: customHours, days: null, applicationId: "*", customDuration: true, priceTier: priceTier.item.label };
       universalCustomKey = true;
     }
     if (!universalCustomKey && product.applicationId && product.applicationId.toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.status(400).json({ error: "Essa opção de key foi configurada para outro APK." });
-    const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
+    const durationMs = universalCustomKey ? customDurationMs : (product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000));
     const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
       if (!user.credits_unlimited) {
@@ -1241,15 +1247,24 @@ app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
 });
 app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
   let product = getKeyProducts().find(item => item.id === String(req.body?.productId || '') && item.enabled);
+  const hasNewCustomDuration = req.body?.customDurationValue !== undefined && req.body?.customDurationValue !== null && req.body?.customDurationValue !== '';
   const customDurationHours = Number(req.body?.customDurationHours);
-  const isCustomDuration = req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== '';
+  const isCustomDuration = hasNewCustomDuration || (req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== '');
   const applicationId = String(req.body?.applicationId || '').trim();
-  if (isCustomDuration && (!Number.isInteger(customDurationHours) || customDurationHours < 1 || customDurationHours > 87600)) return res.status(400).json({ error: 'A duração personalizada deve ser de 1 a 87600 horas.' });
+  let customDurationMs = null, customDurationLabel = '';
+  if (isCustomDuration) {
+    const unit = hasNewCustomDuration ? String(req.body?.customDurationUnit || '') : 'hours';
+    const value = Number(hasNewCustomDuration ? req.body.customDurationValue : req.body.customDurationHours);
+    const multipliers = { minutes: 60000, hours: 3600000, days: 86400000 }, labels = { minutes: 'minuto(s)', hours: 'hora(s)', days: 'dia(s)' };
+    if (!Number.isInteger(value) || value < 1 || !multipliers[unit] || value * multipliers[unit] > 3650 * 86400000) return res.status(400).json({ error: 'Informe uma duração inteira válida entre 1 minuto e 3650 dias.' });
+    customDurationMs = value * multipliers[unit];
+    customDurationLabel = `${value} ${labels[unit]}`;
+  }
   const registeredApp = applicationId ? getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase()) : null;
   if (!isCustomDuration && !product) return res.status(400).json({ error: 'Escolha uma validade ativa.' });
   if (!isCustomDuration && !registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
-  if (isCustomDuration) product = { id: 'owner-custom', label: `Personalizada • ${customDurationHours} hora(s)`, hours: customDurationHours, days: null, unlimited: false, credits: 0, enabled: true, customDuration: true };
-  const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
+  if (isCustomDuration) product = { id: 'owner-custom', label: `Personalizada • ${customDurationLabel}`, hours: customDurationMs / 3600000, days: null, unlimited: false, credits: 0, enabled: true, customDuration: true };
+  const durationMs = isCustomDuration ? customDurationMs : (product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000));
   const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
   const result = createKey(`owner:${req.user.username}`, expiresAt, null, isCustomDuration ? 'Todos os painéis' : registeredApp.name, durationMs, isCustomDuration ? '*' : registeredApp.applicationId);
   res.status(201).json({ ...result, application: isCustomDuration ? 'Todos os painéis' : registeredApp.name, applicationId: isCustomDuration ? '*' : registeredApp.applicationId, universal: isCustomDuration, product });
