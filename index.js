@@ -1112,14 +1112,18 @@ app.put("/backup/key-catalog", backupAuth, (req, res) => {
   }
 });
 app.post("/backup/keys/generate", backupAuth, (req, res) => {
-  const durationHours = Number(req.body?.durationHours);
+  const legacyHours = req.body?.durationHours;
+  const durationUnit = String(req.body?.durationUnit || (legacyHours !== undefined ? "hours" : ""));
+  const durationValue = Number(req.body?.durationValue ?? legacyHours);
   const requesterId = String(req.body?.requesterId || "").replace(/[^0-9]/g, "").slice(0, 32);
-  if (!Number.isInteger(durationHours) || durationHours < 1 || durationHours > 87600) {
-    return res.status(400).json({ error: "Informe uma validade entre 1 e 87600 horas." });
+  const multipliers = { minutes: 60000, hours: 3600000, days: 86400000 };
+  const labels = { minutes: "minuto(s)", hours: "hora(s)", days: "dia(s)" };
+  if (!Number.isInteger(durationValue) || durationValue < 1 || !multipliers[durationUnit] || durationValue * multipliers[durationUnit] > 3650 * 86400000) {
+    return res.status(400).json({ error: "Informe uma validade inteira entre 1 minuto e 3650 dias." });
   }
-  const durationMs = durationHours * 3600000;
+  const durationMs = durationValue * multipliers[durationUnit];
   const result = createKey(`free-claim:${requesterId || "discord"}`, null, null, "Todos os painéis", durationMs, "*");
-  return res.status(201).json({ ...result, application: "Todos os painéis", applicationId: "*", universal: true, durationHours, generatedAt: new Date().toISOString() });
+  return res.status(201).json({ ...result, application: "Todos os painéis", applicationId: "*", universal: true, durationValue, durationUnit, durationLabel: `${durationValue} ${labels[durationUnit]}`, generatedAt: new Date().toISOString() });
 });
 
 // PIX - VER CHAVE CADASTRADA
