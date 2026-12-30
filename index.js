@@ -257,6 +257,7 @@ function decryptKey(value) {
 try { db.exec('ALTER TABLE keys ADD COLUMN key_encrypted TEXT'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits INTEGER NOT NULL DEFAULT 0'); } catch {}
 try { db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL DEFAULT 0'); } catch {}
+try { db.exec('ALTER TABLE users ADD COLUMN custom_key_access INTEGER NOT NULL DEFAULT 0'); } catch {}
 try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_txid TEXT'); } catch {}
 try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_payload TEXT'); } catch {}
 const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
@@ -633,7 +634,7 @@ app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
   const users = db.prepare(`
     SELECT
       id, username, key_limit, access_until,
-      active, created_at, credits, credits_unlimited
+      active, created_at, credits, credits_unlimited, custom_key_access
     FROM users
     ORDER BY created_at DESC
   `).all();
@@ -648,6 +649,7 @@ app.get("/owner/resellers", authenticate, ownerOnly, (req, res) => {
     return {
       ...user,
       creditsUnlimited: !!user.credits_unlimited,
+      customKeyAccess: !!user.custom_key_access,
       generated: generated.total,
       unlimited: user.key_limit === null
     };
@@ -667,7 +669,7 @@ app.patch("/owner/resellers/:id", authenticate, ownerOnly, (req, res) => {
     return res.status(404).json({ error: "Revendedor não encontrado." });
   }
 
-  const { limit, unlimited, accessDays, active } = req.body || {};
+  const { limit, unlimited, accessDays, active, customKeyAccess } = req.body || {};
 
   if (limit !== undefined || unlimited !== undefined) {
     const newLimit = unlimited ? null : Number(limit);
@@ -710,6 +712,11 @@ app.patch("/owner/resellers/:id", authenticate, ownerOnly, (req, res) => {
     ).run(active ? 1 : 0, user.id);
   }
 
+  if (customKeyAccess !== undefined) {
+    if (typeof customKeyAccess !== "boolean") return res.status(400).json({ error: "Informe customKeyAccess como true ou false." });
+    db.prepare("UPDATE users SET custom_key_access=? WHERE id=?").run(customKeyAccess ? 1 : 0, user.id);
+  }
+
   res.json({ success: true });
 });
 
@@ -746,6 +753,7 @@ app.get("/reseller/me", authenticate, resellerOnly, (req, res) => {
     active: !!user.active,
     credits: user.credits || 0,
     creditsUnlimited: !!user.credits_unlimited,
+    customKeyAccess: !!user.custom_key_access,
     keyPriceCents: Number(setting("key_price_cents") || 50),
     renewalCostCredits: Number(setting("renewal_cost_credits") || 4),
     resetHwidCostCredits: resetHwidCredits(),
@@ -828,12 +836,24 @@ app.post(
       });
     }
 
-    const product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
-    if (!product) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
+    const isCustomDuration = req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== "";
+    if (isCustomDuration && !user.custom_key_access) return res.status(403).json({ error: "Sua conta não tem permissão para gerar keys com duração personalizada." });
+    let product = getKeyProducts().find(item => item.id === String(req.body?.productId || "") && item.enabled);
+    if (!product && !isCustomDuration) return res.status(400).json({ error: "Essa opção de key não está disponível. Atualize o painel e escolha uma opção ativa." });
     const applicationId = String(req.body?.applicationId || "").trim();
     const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
     if (!registeredApp) return res.status(400).json({ error: "Escolha um APK disponível pelo application_id cadastrado." });
-    if (product.applicationId && product.applicationId.toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.status(400).json({ error: "Essa opção de key foi configurada para outro APK." });
+    let universalCustomKey = false;
+    if (isCustomDuration) {
+      const customHours = Number(req.body.customDurationHours);
+      if (!Number.isInteger(customHours) || customHours < 1 || customHours > 87600) return res.status(400).json({ error: "A duração personalizada deve ser de 1 a 87600 horas." });
+      const eligible = getKeyProducts().filter(item => item.enabled && (!item.applicationId || item.applicationId.toLowerCase() === registeredApp.applicationId.toLowerCase())).map(item => ({ item, hours: item.unlimited ? null : (item.hours ? Number(item.hours) : Number(item.days) * 24) })).filter(row => row.hours && row.hours >= customHours).sort((a, b) => a.hours - b.hours);
+      const priceTier = eligible[0];
+      if (!priceTier) return res.status(400).json({ error: "A duração personalizada ultrapassa a maior validade ativa configurada para este APK." });
+      product = { ...priceTier.item, label: `Personalizada • ${customHours} hora(s)`, hours: customHours, days: null, applicationId: "*", customDuration: true, priceTier: priceTier.item.label };
+      universalCustomKey = true;
+    }
+    if (!universalCustomKey && product.applicationId && product.applicationId.toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.status(400).json({ error: "Essa opção de key foi configurada para outro APK." });
     const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
     const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
     const operation = db.transaction(() => {
@@ -842,9 +862,9 @@ app.post(
         if (!debit.changes) throw new Error('NO_CREDITS');
         db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), user.id, -product.credits, `Key ${product.label}`, new Date().toISOString());
       }
-      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, registeredApp.name, durationMs, registeredApp.applicationId);
+      const result = createKey(`reseller:${user.id}:${user.username}`, expiresAt, null, universalCustomKey ? "Todos os painéis" : registeredApp.name, durationMs, universalCustomKey ? "*" : registeredApp.applicationId);
       const balance = db.prepare('SELECT credits FROM users WHERE id=?').get(user.id)?.credits || 0;
-      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application: registeredApp.name, applicationId: registeredApp.applicationId };
+      return { ...result, credits: user.credits_unlimited ? null : balance, creditsUnlimited: !!user.credits_unlimited, product, application: universalCustomKey ? "Todos os painéis" : registeredApp.name, applicationId: universalCustomKey ? "*" : registeredApp.applicationId, universal: universalCustomKey };
     });
     try {
       const result = operation();
@@ -1000,6 +1020,26 @@ app.put("/owner/applications", authenticate, ownerOnly, (req, res) => {
     res.json({ success: true, applications: names });
   } catch (error) {
     res.status(400).json({ error: error.message || "Não consegui salvar os APKs." });
+  }
+});
+
+app.get("/owner/key-catalog", authenticate, ownerOnly, (req, res) => {
+  res.json({ keyProducts: getKeyProducts(), applications: getApplications() });
+});
+app.put("/owner/key-catalog", authenticate, ownerOnly, (req, res) => {
+  try {
+    const keyProducts = normalizeKeyProducts(req.body?.keyProducts);
+    const applications = requireConfiguredApplicationIds(normalizeApplicationNames(req.body?.applications));
+    const enabledIds = new Set(applications.filter(app => app.enabled).map(app => app.applicationId.toLowerCase()));
+    if (keyProducts.some(product => product.enabled && product.applicationId && !enabledIds.has(product.applicationId.toLowerCase()))) return res.status(400).json({ error: "Há uma validade vinculada a um APK que está inativo ou não cadastrado." });
+    const save = db.transaction(() => {
+      saveSetting("key_products", JSON.stringify(keyProducts));
+      saveSetting("key_applications", JSON.stringify(applications));
+    });
+    save();
+    return res.json({ success: true, keyProducts, applications });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || "Não consegui salvar o catálogo de keys e APKs." });
   }
 });
 
@@ -1196,19 +1236,23 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   }); tx(); res.json({ success: true });
 });
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
-  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id FROM keys ORDER BY created_at DESC').all().map(k => ({...k, key: decryptKey(k.key_encrypted)}));
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id,device_hash FROM keys ORDER BY created_at DESC').all().map(k => ({...k, deviceUsed: Boolean(k.device_hash), device_hash: undefined, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
 });
 app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
-  const product = getKeyProducts().find(item => item.id === String(req.body?.productId || '') && item.enabled);
+  let product = getKeyProducts().find(item => item.id === String(req.body?.productId || '') && item.enabled);
+  const customDurationHours = Number(req.body?.customDurationHours);
+  const isCustomDuration = req.body?.customDurationHours !== undefined && req.body?.customDurationHours !== null && req.body?.customDurationHours !== '';
   const applicationId = String(req.body?.applicationId || '').trim();
-  const registeredApp = getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase());
-  if (!product) return res.status(400).json({ error: 'Escolha uma validade ativa.' });
-  if (!registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
+  if (isCustomDuration && (!Number.isInteger(customDurationHours) || customDurationHours < 1 || customDurationHours > 87600)) return res.status(400).json({ error: 'A duração personalizada deve ser de 1 a 87600 horas.' });
+  const registeredApp = applicationId ? getApplications().find(app => app.enabled && app.applicationId && app.applicationId.toLowerCase() === applicationId.toLowerCase()) : null;
+  if (!isCustomDuration && !product) return res.status(400).json({ error: 'Escolha uma validade ativa.' });
+  if (!isCustomDuration && !registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
+  if (isCustomDuration) product = { id: 'owner-custom', label: `Personalizada • ${customDurationHours} hora(s)`, hours: customDurationHours, days: null, unlimited: false, credits: 0, enabled: true, customDuration: true };
   const durationMs = product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000);
   const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
-  const result = createKey(`owner:${req.user.username}`, expiresAt, null, registeredApp.name, durationMs, registeredApp.applicationId);
-  res.status(201).json({ ...result, application: registeredApp.name, applicationId: registeredApp.applicationId, product });
+  const result = createKey(`owner:${req.user.username}`, expiresAt, null, isCustomDuration ? 'Todos os painéis' : registeredApp.name, durationMs, isCustomDuration ? '*' : registeredApp.applicationId);
+  res.status(201).json({ ...result, application: isCustomDuration ? 'Todos os painéis' : registeredApp.name, applicationId: isCustomDuration ? '*' : registeredApp.applicationId, universal: isCustomDuration, product });
 });
 app.post('/owner/keys/renew', authenticate, ownerOnly, (req, res) => {
   const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
@@ -1289,7 +1333,7 @@ function validateIssuedKey({ key, applicationId, deviceId, req }) {
     db.prepare("UPDATE keys SET application_id = ?, app_id = ? WHERE id = ? AND application_id IS NULL").run(legacyApp.applicationId, legacyApp.name, row.id);
     currentKey = db.prepare("SELECT app_id, application_id FROM keys WHERE id = ?").get(row.id);
   }
-  if (String(currentKey.application_id || "").toLowerCase() !== registeredApp.applicationId.toLowerCase()) {
+  if (String(currentKey.application_id || "").toLowerCase() !== "*" && String(currentKey.application_id || "").toLowerCase() !== registeredApp.applicationId.toLowerCase()) {
     return { status: 200, body: { valid: false, success: false, reason: "app_mismatch", error: "Esta key foi gerada para outro aplicativo." } };
   }
 
