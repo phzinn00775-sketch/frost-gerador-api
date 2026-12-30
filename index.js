@@ -863,7 +863,8 @@ app.post(
     }
     if (!universalCustomKey && product.applicationId && product.applicationId.toLowerCase() !== registeredApp.applicationId.toLowerCase()) return res.status(400).json({ error: "Essa opção de key foi configurada para outro APK." });
     const durationMs = universalCustomKey ? customDurationMs : (product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000));
-    const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
+    // A duração de keys finitas começa somente na primeira ativação válida no APK.
+    const expiresAt = null;
     const operation = db.transaction(() => {
       if (!user.credits_unlimited) {
         const debit = db.prepare('UPDATE users SET credits = credits - ? WHERE id = ? AND credits >= ?').run(product.credits, user.id, product.credits);
@@ -892,7 +893,7 @@ app.get(
   resellerOnly,
   (req, res) => {
     const keys = db.prepare(`
-      SELECT id, label, created_at, expires_at, revoked, app_id, application_id
+      SELECT id, label, created_at, expires_at, revoked, app_id, application_id, duration_ms
       FROM keys
       WHERE label LIKE ?
       ORDER BY created_at DESC
@@ -909,6 +910,7 @@ app.post("/reseller/keys/renew", authenticate, resellerOnly, checkAccess, (req, 
   if (!row || row.revoked || !String(row.label || "").startsWith(`reseller:${req.reseller.id}:`)) {
     return res.status(404).json({ error: "Key não encontrada na sua conta." });
   }
+  if (!row.expires_at && Number(row.duration_ms) > 0) return res.status(400).json({ error: "Esta key ainda não foi ativada. A validade começará quando ela for ativada no APK." });
   if (!row.expires_at) return res.status(400).json({ error: "Key permanente não precisa de renovação. Para trocar de aparelho, use Reset HWID." });
   let durationMs = Number(row.duration_ms) || (Date.parse(row.expires_at) - Date.parse(row.created_at));
   if (!Number.isSafeInteger(durationMs) || durationMs < 3600000 || durationMs > 315360000000) {
@@ -1244,7 +1246,7 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   }); tx(); res.json({ success: true });
 });
 app.get('/owner/keys', authenticate, ownerOnly, (req, res) => {
-  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id,device_hash,device_name FROM keys ORDER BY created_at DESC').all().map(k => ({...k, deviceUsed: Boolean(k.device_hash), deviceName: k.device_name || "", device_hash: undefined, device_name: undefined, key: decryptKey(k.key_encrypted)}));
+  const keys = db.prepare('SELECT id,key_encrypted,label,created_at,expires_at,revoked,app_id,application_id,device_hash,device_name,duration_ms FROM keys ORDER BY created_at DESC').all().map(k => ({...k, deviceUsed: Boolean(k.device_hash), deviceName: k.device_name || "", device_hash: undefined, device_name: undefined, key: decryptKey(k.key_encrypted)}));
   res.json({ keys });
 });
 app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
@@ -1267,7 +1269,8 @@ app.post('/owner/keys/generate', authenticate, ownerOnly, (req, res) => {
   if (!isCustomDuration && !registeredApp) return res.status(400).json({ error: 'Escolha um APK disponível pelo application_id cadastrado.' });
   if (isCustomDuration) product = { id: 'owner-custom', label: `Personalizada • ${customDurationLabel}`, hours: customDurationMs / 3600000, days: null, unlimited: false, credits: 0, enabled: true, customDuration: true };
   const durationMs = isCustomDuration ? customDurationMs : (product.unlimited ? null : (product.hours ? product.hours * 3600000 : product.days * 86400000));
-  const expiresAt = durationMs === null ? null : new Date(Date.now() + durationMs).toISOString();
+  // A duração começa no primeiro login autorizado do APK, não na emissão.
+  const expiresAt = null;
   const result = createKey(`owner:${req.user.username}`, expiresAt, null, isCustomDuration ? 'Todos os painéis' : registeredApp.name, durationMs, isCustomDuration ? '*' : registeredApp.applicationId);
   res.status(201).json({ ...result, application: isCustomDuration ? 'Todos os painéis' : registeredApp.name, applicationId: isCustomDuration ? '*' : registeredApp.applicationId, universal: isCustomDuration, product });
 });
@@ -1275,6 +1278,7 @@ app.post('/owner/keys/renew', authenticate, ownerOnly, (req, res) => {
   const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
   const row = db.prepare('SELECT * FROM keys WHERE key_hash = ?').get(hashKey(rawKey));
   if (!row || row.revoked) return res.status(404).json({ error: 'Key não encontrada ou revogada.' });
+  if (!row.expires_at && Number(row.duration_ms) > 0) return res.status(400).json({ error: 'Esta key ainda não foi ativada. A validade começará quando ela for ativada no APK.' });
   if (!row.expires_at) return res.status(400).json({ error: 'Key permanente não precisa de renovação.' });
   const durationMs = Number(row.duration_ms) || (Date.parse(row.expires_at) - Date.parse(row.created_at));
   if (!Number.isSafeInteger(durationMs) || durationMs < 3600000) return res.status(400).json({ error: 'Não consegui identificar a validade original desta key.' });
@@ -1365,10 +1369,17 @@ function validateIssuedKey({ key, applicationId, deviceId, deviceName = "", req 
     boundDeviceHash = db.prepare("SELECT device_hash FROM keys WHERE id = ?").get(row.id)?.device_hash;
   }
   if (boundDeviceHash !== deviceHash) return { status: 200, body: { valid: false, success: false, reason: "device_mismatch", error: "Esta key já foi ativada em outro dispositivo." } };
+  // Inicia a validade uma única vez, depois de validar APK e vincular o primeiro aparelho.
+  let activation = db.prepare("SELECT expires_at, duration_ms FROM keys WHERE id = ?").get(row.id);
+  if (!activation.expires_at && Number(activation.duration_ms) > 0) {
+    const firstExpiry = new Date(Date.now() + Number(activation.duration_ms)).toISOString();
+    db.prepare("UPDATE keys SET expires_at = ? WHERE id = ? AND expires_at IS NULL AND device_hash = ?").run(firstExpiry, row.id, deviceHash);
+    activation = db.prepare("SELECT expires_at, duration_ms FROM keys WHERE id = ?").get(row.id);
+  }
   const cleanDeviceName = String(deviceName || "").replace(/[\r\n\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
   if (cleanDeviceName) db.prepare("UPDATE keys SET device_name=? WHERE id=? AND device_hash=?").run(cleanDeviceName, row.id, deviceHash);
   const savedDeviceName = db.prepare("SELECT device_name FROM keys WHERE id=?").get(row.id)?.device_name || "";
-  return { status: 200, body: { valid: true, success: true, authenticated: true, expiresAt: row.expires_at, expires_at: row.expires_at, deviceBound: true, deviceName: savedDeviceName, application: registeredApp.name, applicationId: registeredApp.applicationId, application_id: registeredApp.applicationId } };
+  return { status: 200, body: { valid: true, success: true, authenticated: true, expiresAt: activation.expires_at, expires_at: activation.expires_at, deviceBound: true, deviceName: savedDeviceName, application: registeredApp.name, applicationId: registeredApp.applicationId, application_id: registeredApp.applicationId } };
 }
 
 const apkChallenges = new Map();
@@ -1457,10 +1468,11 @@ app.post("/admin/keys", admin, (req, res) => {
       return res.status(400).json({ error: "Prazo inválido." });
     }
 
-    expiresAt = new Date(Date.now() + days * 86400000).toISOString();
+    expiresAt = null;
   }
 
-  const result = createKey(label, expiresAt);
+  const durationMs = expiresInDays === null ? null : Number(expiresInDays) * 86400000;
+  const result = createKey(label, expiresAt, null, null, durationMs);
 
   res.status(201).json(result);
 });
