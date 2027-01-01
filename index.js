@@ -450,7 +450,7 @@ app.post("/auth/register", async (req, res) => {
     }
     const passwordHash = await bcrypt.hash(password, 12);
     const id = crypto.randomUUID();
-    db.prepare(`INSERT INTO users (id, username, password_hash, key_limit, access_until, active, created_at, credits, credits_unlimited) VALUES (?, ?, ?, NULL, NULL, 1, ?, 0)`)
+    db.prepare(`INSERT INTO users (id, username, password_hash, key_limit, access_until, active, created_at, credits, credits_unlimited) VALUES (?, ?, ?, NULL, NULL, 1, ?, 0, 0)`)
       .run(id, cleanUsername, passwordHash, new Date().toISOString());
     return res.status(201).json({ success: true, message: "Conta criada! Entre e compre créditos para gerar Keys.", username: cleanUsername });
   } catch (error) {
