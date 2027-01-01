@@ -1,7 +1,7 @@
 {
   "name": "frost-gerador-api",
   "version": "2.1.0",
-  "description": "API EQUIP GENERATION com créditos e pagamentos PIX manuais",
+  "description": "API EQUIP GENERATION com créditos e pagamentos Pix manual ou Mercado Pago",
   "main": "index.js",
   "scripts": {"start": "node index.js"},
   "engines": {"node": "22.x"},

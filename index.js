@@ -21,6 +21,9 @@ const PORT = process.env.PORT || 3000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 const BACKUP_TOKEN = process.env.BACKUP_TOKEN || ADMIN_TOKEN;
 const SESSION_SECRET = process.env.SESSION_SECRET;
+const MERCADOPAGO_ACCESS_TOKEN = String(process.env.MERCADOPAGO_ACCESS_TOKEN || "").trim();
+const MERCADOPAGO_WEBHOOK_SECRET = String(process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim();
+const mercadoPagoReady = Boolean(MERCADOPAGO_ACCESS_TOKEN && MERCADOPAGO_WEBHOOK_SECRET);
 const OWNER_USERNAME = process.env.OWNER_USERNAME;
 const OWNER_PASSWORD = process.env.OWNER_PASSWORD;
 const DB_PATH = process.env.DB_PATH || "./keys.db";
@@ -141,7 +144,7 @@ CREATE TABLE IF NOT EXISTS credit_orders (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, quantity INTEGER NOT NULL,
   unit_price_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
-  pix_txid TEXT, pix_payload TEXT,
+  pix_txid TEXT, pix_payload TEXT, payment_provider TEXT, provider_order_id TEXT, provider_payment_id TEXT, provider_status_detail TEXT,
   FOREIGN KEY(user_id) REFERENCES users(id)
 );
 CREATE TABLE IF NOT EXISTS credit_ledger (
@@ -262,6 +265,10 @@ try { db.exec('ALTER TABLE users ADD COLUMN credits_unlimited INTEGER NOT NULL D
 try { db.exec('ALTER TABLE users ADD COLUMN custom_key_access INTEGER NOT NULL DEFAULT 0'); } catch {}
 try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_txid TEXT'); } catch {}
 try { db.exec('ALTER TABLE credit_orders ADD COLUMN pix_payload TEXT'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN payment_provider TEXT'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN provider_order_id TEXT'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN provider_payment_id TEXT'); } catch {}
+try { db.exec('ALTER TABLE credit_orders ADD COLUMN provider_status_detail TEXT'); } catch {}
 const setting = name => db.prepare('SELECT value FROM settings WHERE name=?').get(name)?.value;
 const saveSetting = (name, value) => db.prepare(`INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`).run(name, String(value));
 
@@ -1017,19 +1024,21 @@ app.get("/owner/pix", authenticate, ownerOnly, (req, res) => {
     keyPriceCents: Number(setting('key_price_cents') || 50),
     renewalCostCredits: Number(setting('renewal_cost_credits') || 4),
     keyProducts: getKeyProducts(),
-    applications: getApplications()
+    applications: getApplications(),
+    paymentProvider: mercadoPagoReady ? "mercadopago" : "manual",
+    mercadoPagoConfigured: mercadoPagoReady
   });
 });
 
 app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   const { pixKey, pixCopyPaste = '', pixQrImage = '', pixRecipientName = '', pixCity = '', keyPriceCents = 50, renewalCostCredits = 4, keyProducts, applications } = req.body || {};
 
-  if (typeof pixKey !== "string" || pixKey.trim().length < 3) {
+  if (!mercadoPagoReady && (typeof pixKey !== "string" || pixKey.trim().length < 3)) {
     return res.status(400).json({ error: "Chave Pix inválida." });
   }
 
   const recipientName = cleanPixText(pixRecipientName, 25), city = cleanPixText(pixCity, 15);
-  if (!recipientName || !city) return res.status(400).json({ error: "Preencha o nome do recebedor e a cidade para gerar o QR Pix com valor." });
+  if (!mercadoPagoReady && (!recipientName || !city)) return res.status(400).json({ error: "Preencha o nome do recebedor e a cidade para gerar o QR Pix com valor." });
   if (!Number.isInteger(Number(keyPriceCents)) || Number(keyPriceCents) < 1 || Number(keyPriceCents) > 100000) return res.status(400).json({ error: 'Preço por Key inválido.' });
   if (!Number.isInteger(Number(renewalCostCredits)) || Number(renewalCostCredits) < 1 || Number(renewalCostCredits) > 100000) return res.status(400).json({ error: 'O custo da renovação deve ser de 1 a 100.000 créditos.' });
   if (pixQrImage && (!/^data:image\/(png|jpeg|webp);base64,/.test(pixQrImage) || pixQrImage.length > 1500000)) return res.status(400).json({ error: 'Imagem QR inválida ou muito grande.' });
@@ -1041,7 +1050,7 @@ app.put("/owner/pix", authenticate, ownerOnly, (req, res) => {
   catch (error) { return res.status(400).json({ error: error.message }); }
   try {
     const save = db.transaction(() => {
-      saveSetting('pix_key', pixKey.trim());
+      saveSetting('pix_key', String(pixKey || '').trim());
       saveSetting('pix_copy_paste', String(pixCopyPaste).trim());
       saveSetting('pix_recipient_name', recipientName);
       saveSetting('pix_city', city);
@@ -1255,17 +1264,56 @@ app.patch(
   }
 );
 
-// COMPRA DE CRÉDITOS POR PIX (APROVAÇÃO MANUAL)
+// COMPRA DE CRÉDITOS POR PIX. Com Mercado Pago configurado, o crédito é liberado pelo webhook verificado.
 app.post('/credits/orders', authenticate, resellerOnly, async (req, res) => {
   const quantity = Number(req.body?.quantity);
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10000) return res.status(400).json({ error: 'Quantidade inválida.' });
   const unit = Number(setting('key_price_cents') || 50);
   const totalCents = quantity * unit;
+  const payerEmail = String(req.body?.payerEmail || '').trim().toLowerCase();
+  if (!mercadoPagoReady) return res.status(503).json({ error: 'A confirmação automática exige MERCADOPAGO_ACCESS_TOKEN e MERCADOPAGO_WEBHOOK_SECRET configurados no Render.' });
+  if (mercadoPagoReady && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payerEmail)) return res.status(400).json({ error: 'Informe um e-mail válido para criar a cobrança Pix.' });
+  const id = crypto.randomUUID();
+  const txid = crypto.randomBytes(12).toString('hex').toUpperCase();
+  if (mercadoPagoReady) {
+    db.prepare('INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at,pix_txid,status,payment_provider) VALUES(?,?,?,?,?,?,?,\'pending\',\'mercadopago\')').run(id, req.reseller.id, quantity, unit, totalCents, new Date().toISOString(), txid);
+    try {
+      const amount = (totalCents / 100).toFixed(2);
+      const response = await fetch('https://api.mercadopago.com/v1/orders', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${MERCADOPAGO_ACCESS_TOKEN}`, 'Content-Type': 'application/json', Accept: 'application/json', 'X-Idempotency-Key': id },
+        body: JSON.stringify({
+          type: 'online', total_amount: amount, external_reference: id, processing_mode: 'automatic',
+          transactions: { payments: [{ amount, payment_method: { id: 'pix', type: 'bank_transfer' } }] },
+          payer: { email: payerEmail }
+        }),
+        signal: AbortSignal.timeout(25000)
+      });
+      const remote = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const details = String(remote.message || remote.error || `HTTP ${response.status}`).slice(0, 260);
+        db.prepare("UPDATE credit_orders SET status='rejected',provider_status_detail=? WHERE id=? AND status='pending'").run(details, id);
+        console.error('Mercado Pago recusou a criação de order:', response.status, details);
+        return res.status(502).json({ error: 'O Mercado Pago não conseguiu criar o Pix. Confira as credenciais de teste e tente novamente.' });
+      }
+      const payment = remote.transactions?.payments?.[0] || {}, method = payment.payment_method || {};
+      const pixPayload = String(method.qr_code || ''), qrBase64 = String(method.qr_code_base64 || '');
+      if (!remote.id || !pixPayload || !qrBase64 || String(remote.external_reference || '') !== id || Math.round(Number(remote.total_amount) * 100) !== totalCents) {
+        db.prepare("UPDATE credit_orders SET status='rejected',provider_status_detail='Resposta Pix incompleta ou divergente' WHERE id=? AND status='pending'").run(id);
+        console.error('Resposta incompleta ao criar order Mercado Pago:', JSON.stringify({ hasId: Boolean(remote.id), hasPix: Boolean(pixPayload), hasQr: Boolean(qrBase64) }));
+        return res.status(502).json({ error: 'O Mercado Pago retornou uma cobrança incompleta. Nenhum crédito foi adicionado.' });
+      }
+      db.prepare('UPDATE credit_orders SET provider_order_id=?,provider_payment_id=?,provider_status_detail=?,pix_payload=? WHERE id=?').run(String(remote.id), String(payment.id || ''), String(payment.status_detail || remote.status_detail || ''), pixPayload, id);
+      return res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents, status: 'pending', txid, pixCopyPaste: pixPayload, pixQrDataUrl: `data:image/png;base64,${qrBase64}`, ticketUrl: String(method.ticket_url || ''), paymentProvider: 'mercadopago' });
+    } catch (error) {
+      db.prepare("UPDATE credit_orders SET status='rejected',provider_status_detail=? WHERE id=? AND status='pending'").run(String(error.message || error).slice(0, 240), id);
+      console.error('Falha ao criar Pix no Mercado Pago:', error.message);
+      return res.status(502).json({ error: 'Não consegui comunicar com o Mercado Pago agora. Tente novamente mais tarde.' });
+    }
+  }
   const pixKey = String(setting('pix_key') || '').trim();
   const recipientName = setting('pix_recipient_name') || '';
   const city = setting('pix_city') || '';
-  const id = crypto.randomUUID();
-  const txid = crypto.randomBytes(12).toString('hex').toUpperCase();
   let pixPayload, pixQrDataUrl;
   try {
     pixPayload = buildCreditPixPayload({ pixKey, amountCents: totalCents, txid, recipientName, city });
@@ -1273,8 +1321,63 @@ app.post('/credits/orders', authenticate, resellerOnly, async (req, res) => {
   } catch (error) {
     return res.status(400).json({ error: error.message || 'Não consegui gerar o Pix deste pedido.' });
   }
-  db.prepare('INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at,pix_txid,pix_payload) VALUES(?,?,?,?,?,?,?,?)').run(id, req.reseller.id, quantity, unit, totalCents, new Date().toISOString(), txid, pixPayload);
-  res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents, status: 'pending', txid, pixCopyPaste: pixPayload, pixQrDataUrl });
+  db.prepare('INSERT INTO credit_orders(id,user_id,quantity,unit_price_cents,total_cents,created_at,pix_txid,pix_payload,payment_provider) VALUES(?,?,?,?,?,?,?,?,\'manual\')').run(id, req.reseller.id, quantity, unit, totalCents, new Date().toISOString(), txid, pixPayload);
+  res.status(201).json({ orderId: id, quantity, unitPriceCents: unit, totalCents, status: 'pending', txid, pixCopyPaste: pixPayload, pixQrDataUrl, paymentProvider: 'manual' });
+});
+
+app.get('/credits/orders/:id', authenticate, resellerOnly, (req, res) => {
+  const order = db.prepare('SELECT id,quantity,total_cents,status,created_at,payment_provider,provider_status_detail FROM credit_orders WHERE id=? AND user_id=?').get(String(req.params.id), req.reseller.id);
+  if (!order) return res.status(404).json({ error: 'Pedido não encontrado.' });
+  res.json({ orderId: order.id, quantity: order.quantity, totalCents: order.total_cents, status: order.status, paymentProvider: order.payment_provider || 'manual', statusDetail: order.provider_status_detail || '', createdAt: order.created_at });
+});
+
+function validMercadoPagoWebhook(req, dataId) {
+  if (!MERCADOPAGO_WEBHOOK_SECRET) return false;
+  const raw = String(req.get('x-signature') || ''), requestId = String(req.get('x-request-id') || ''), parts = Object.fromEntries(raw.split(',').map(item => { const index = item.indexOf('='); return index < 0 ? ['', ''] : [item.slice(0, index).trim(), item.slice(index + 1).trim()]; }).filter(([key]) => key));
+  if (!parts.ts || !parts.v1) return false;
+  const manifest = `${dataId ? `id:${dataId};` : ''}${requestId ? `request-id:${requestId};` : ''}ts:${parts.ts};`;
+  const expected = crypto.createHmac('sha256', MERCADOPAGO_WEBHOOK_SECRET).update(manifest).digest();
+  let received; try { received = Buffer.from(parts.v1, 'hex'); } catch { return false; }
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
+}
+
+app.post('/webhooks/mercadopago', async (req, res) => {
+  if (!mercadoPagoReady) return res.status(503).json({ error: 'Webhook do Mercado Pago ainda não configurado.' });
+  const dataId = String(req.query['data.id'] || req.body?.data?.id || '').trim();
+  if (!dataId || !validMercadoPagoWebhook(req, dataId)) return res.status(401).json({ error: 'Assinatura de webhook inválida.' });
+  const eventType = String(req.body?.type || req.query.type || '');
+  if (eventType && eventType !== 'order') return res.sendStatus(200);
+  try {
+    const response = await fetch(`https://api.mercadopago.com/v1/orders/${encodeURIComponent(dataId)}`, { headers: { Authorization: `Bearer ${MERCADOPAGO_ACCESS_TOKEN}`, Accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+    const remote = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(`Mercado Pago retornou HTTP ${response.status}.`);
+    const localId = String(remote.external_reference || ''), order = db.prepare('SELECT * FROM credit_orders WHERE id=? AND payment_provider=\'mercadopago\'').get(localId);
+    if (!order || String(order.provider_order_id || '') !== String(remote.id || dataId)) return res.sendStatus(200);
+    const remoteAmount = Math.round(Number(remote.total_amount) * 100);
+    if (remoteAmount !== Number(order.total_cents)) return res.status(409).json({ error: 'O valor da cobrança não corresponde ao pedido.' });
+    const payment = remote.transactions?.payments?.[0] || {}, detail = String(payment.status_detail || remote.status_detail || ''), paymentId = String(payment.id || '');
+    const paid = remote.status === 'processed' || (payment.status === 'processed' && detail === 'accredited');
+    const declined = ['canceled','rejected','expired'].includes(String(remote.status || '').toLowerCase()) || ['canceled','rejected','expired'].includes(String(payment.status || '').toLowerCase());
+    if (paid) {
+      const settle = db.transaction(() => {
+        const current = db.prepare('SELECT status FROM credit_orders WHERE id=?').get(order.id);
+        if (!current || current.status !== 'pending') return false;
+        db.prepare("UPDATE credit_orders SET status='approved',provider_payment_id=?,provider_status_detail=? WHERE id=? AND status='pending'").run(paymentId, detail || 'accredited', order.id);
+        db.prepare('UPDATE users SET credits=credits+? WHERE id=?').run(order.quantity, order.user_id);
+        db.prepare('INSERT INTO credit_ledger(id,user_id,delta,reason,created_at) VALUES(?,?,?,?,?)').run(crypto.randomUUID(), order.user_id, order.quantity, 'Compra Pix Mercado Pago aprovada', new Date().toISOString());
+        return true;
+      });
+      settle();
+    } else if (declined && order.status === 'pending') {
+      db.prepare("UPDATE credit_orders SET status='rejected',provider_payment_id=?,provider_status_detail=? WHERE id=? AND status='pending'").run(paymentId, detail || String(remote.status), order.id);
+    } else {
+      db.prepare('UPDATE credit_orders SET provider_payment_id=?,provider_status_detail=? WHERE id=?').run(paymentId, detail || String(remote.status_detail || ''), order.id);
+    }
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('Falha ao processar webhook Mercado Pago:', error.message);
+    return res.status(500).json({ error: 'Não consegui atualizar o pedido.' });
+  }
 });
 
 app.get('/owner/credit-orders', authenticate, ownerOnly, (req, res) => {
@@ -1286,6 +1389,7 @@ app.patch('/owner/credit-orders/:id', authenticate, ownerOnly, (req, res) => {
   if (!['approve','reject'].includes(action)) return res.status(400).json({ error: 'Ação inválida.' });
   const order = db.prepare('SELECT * FROM credit_orders WHERE id=?').get(req.params.id);
   if (!order || order.status !== 'pending') return res.status(404).json({ error: 'Pedido não encontrado ou já processado.' });
+  return res.status(409).json({ error: 'A confirmação manual foi desativada. Só uma aprovação automática recebida e validada do Mercado Pago libera os créditos.' });
   const tx = db.transaction(() => {
     db.prepare('UPDATE credit_orders SET status=? WHERE id=?').run(action === 'approve' ? 'approved' : 'rejected', order.id);
     if (action === 'approve') {
